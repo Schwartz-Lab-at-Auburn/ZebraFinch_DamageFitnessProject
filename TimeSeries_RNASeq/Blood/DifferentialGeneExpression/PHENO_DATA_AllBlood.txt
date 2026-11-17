@@ -66,18 +66,18 @@ ZF_4756_D_BL	Control	paired-end
 ZF_4757_D_BL	Heat	paired-end
 ZF_4761_B_BL	Baseline (2 weeks prior to Heat)	paired-end
 ZF_4764_D_BL	Heat	paired-end
-ZF_4765_D_BL	Heat_24-HR_Repair	paired-end
+ZF_4765_D_BL	Heat_2-HR_Repair	paired-end
 ZF_4767_D_BL	Control	paired-end
 ZF_4767_D_BL_RiboFree	Control	paired-end
 ZF_4768_B_BL	Baseline (2 weeks prior to Heat)	paired-end
 ZF_4770_D_BL	Control	paired-end
 ZF_4771_D_BL	Heat	paired-end
-ZF_4773_D_BL	Heat_24-HR_Repair	paired-end
+ZF_4773_D_BL	Heat_2-HR_Repair	paired-end
 ZF_4774_B_BL	Baseline (2 weeks prior to Heat)	paired-end
 ZF_4775_B_BL	Baseline (2 weeks prior to Heat_2-HR_Repair)	paired-end
 ZF_4779_D_BL	Control	paired-end
 ZF_4781_D_BL	Control	paired-end
-ZF_4782_D_BL	Heat_2-HR_Repair	paired-end
+ZF_4782_D_BL	Heat_24-HR_Repair	paired-end
 ZF_4783_D_BL	Heat	paired-end
 ZF_4784_B_BL	Baseline (2 weeks prior to Heat_2-WK_Repair)	paired-end
 ZF_4784_D_BL	Heat_2-WK_Repair	paired-end
