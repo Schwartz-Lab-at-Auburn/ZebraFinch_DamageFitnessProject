@@ -149,6 +149,66 @@ boxplot(
 
 library(limma)
 
+### Treatment
+
+dge_AB_Trt_voom <- DGEList(
+  counts  = Raw_Counts_AB,
+  samples = ZF_Blood_sample_list
+)
+
+# Sanity Check
+table(dge_AB_Trt_voom$samples$treatment)
+cat("Treatment Subset\n")
+cat("Total genes (before filtering):", nrow(dge_AB_Trt_voom), "\n\n")
+
+dge_AB_Trt_voom$samples$treatment <- droplevels(factor(dge_AB_Trt_voom$samples$treatment))
+
+design_trt_voom <- model.matrix(~ 0 + treatment, data = dge_AB_Trt_voom$samples)
+colnames(design_trt_voom) <- levels(dge_AB_Trt_voom$samples$treatment)
+
+keep_trt_voom <- filterByExpr(dge_AB_Trt_voom, design_trt_voom)
+dge_AB_Trt_voom <- dge_AB_Trt_voom[keep_trt_voom, , keep.lib.sizes = FALSE]
+
+cat("Genes after filtering:", nrow(dge_AB_Trt_voom), "\n\n")
+
+dge_AB_Trt_voom <- calcNormFactors(dge_AB_Trt_voom, method = "TMM")
+
+v_trt <- voom(dge_AB_Trt_voom, design_trt_voom, plot = TRUE)
+
+fit_trt_voom <- lmFit(v_trt, design_trt_voom)
+
+contrast_trt_voom <- makeContrasts(
+  Heat_vs_Control = Heat - Control,
+  levels = design_trt_voom
+)
+cat("Contrast:\n")
+print(contrast_trt_voom)
+
+fit_trt_voom <- contrasts.fit(fit_trt_voom, contrast_trt_voom)
+fit_trt_voom <- eBayes(fit_trt_voom)
+
+DEG_trt_voom <- topTable(fit_trt_voom, coef = "Heat_vs_Control", n = Inf, sort.by = "P")
+DEG_trt_voom$Gene_ID <- rownames(DEG_trt_voom)
+
+sig_trt_voom <- DEG_trt_voom[DEG_trt_voom$adj.P.Val < 0.1, ]
+sig_trt_voom_up <- sig_trt_voom[sig_trt_voom$logFC > 0, ]
+sig_trt_voom_down <- sig_trt_voom[sig_trt_voom$logFC < 0, ]
+
+cat("Treatment DEG Results 0.1 (limma-voom)\n")
+cat("Total significant DEGs:", nrow(sig_trt_voom), "\n")
+cat("Upregulated in Heat:", nrow(sig_trt_voom_up), "\n")
+cat("Downregulated in Heat:", nrow(sig_trt_voom_down), "\n\n")
+
+stringent_sig_trt_voom <- DEG_trt_voom[DEG_trt_voom$adj.P.Val < 0.05, ]
+stringent_sig_trt_voom_up <- stringent_sig_trt_voom[stringent_sig_trt_voom$logFC > 0, ]
+stringent_sig_trt_voom_down <- stringent_sig_trt_voom[stringent_sig_trt_voom$logFC < 0, ]
+
+cat("Treatment DEG Results 0.05 (limma-voom)\n")
+cat("Total significant DEGs:", nrow(stringent_sig_trt_voom), "\n")
+cat("Upregulated in Heat:", nrow(stringent_sig_trt_voom_up), "\n")
+cat("Downregulated in Heat:", nrow(stringent_sig_trt_voom_down), "\n\n")
+
+
 ### Males only
 
 ## Remove females samples
@@ -338,7 +398,7 @@ library(DESeq2)
 dds_interaction <- DESeqDataSetFromMatrix(
   countData = Raw_Counts_AB,
   colData   = ZF_Blood_sample_list,
-  design    = ~ 0 + treatment + sex + treatment:sex
+  design    = ~ treatment + sex + treatment:sex
 )
 
 # Perform a pre-filtering to remove rows (genes) that have less, on average across individuals, 100 reads mapped per individual. 49 individuals x 100 reads = 4900 reads. A gene must have at least 4900 reads total to be included for analysis.
@@ -396,12 +456,13 @@ cat("Downregulated in Heat:", nrow(stringent_sig_int_deseq_down), "\n\n")
 ## Full dataset - treatment
 
 # USE FILTERED WHOLE DATASET, from interaction for every model
+# removed the 0 + in the model and updated line 478
 
 # Build DESeq2 object
 dds_trt <- DESeqDataSetFromMatrix(
   countData = Raw_Counts_AB,
   colData   = ZF_Blood_sample_list,
-  design    = ~ 0 + treatment)
+  design    = ~ treatment)
 
 # Perform a pre-filtering to remove rows (genes) that have less, on average across individuals, 100 reads mapped per individual. 49 individuals x 100 reads = 4900 reads. A gene must have at least 4900 reads total to be included for analysis.
 
@@ -414,7 +475,7 @@ dds_trt <- DESeq(keep_trt_deseq)
 
 res_trt <- results(
     dds_trt,
-    name = "treatmentHeat"
+    name = "treatment_Heat_vs_Control"
 )
 
 summary(res_trt)
@@ -429,11 +490,11 @@ sig_trt_deseq_down <- sig_trt_deseq[sig_trt_deseq$log2FoldChange < -1, ]
 
 cat("Treatment DEG Results 0.1 (DESeq2)\n")
 cat("Total significant DEGs:", nrow(sig_trt_deseq), "\n")
-# 10148
+# 2491
 cat("Upregulated in Heat:", nrow(sig_trt_deseq_up), "\n")
-# 10148
+# 179
 cat("Downregulated in Heat:", nrow(sig_trt_deseq_down), "\n\n")
-# 0
+# 29
 
 ## Full dataset - sex
 
@@ -441,7 +502,7 @@ cat("Downregulated in Heat:", nrow(sig_trt_deseq_down), "\n\n")
 dds_sex <- DESeqDataSetFromMatrix(
   countData = Raw_Counts_AB,
   colData   = ZF_Blood_sample_list,
-  design    = ~ 0 + sex)
+  design    = ~ sex)
 
 # Perform a pre-filtering to remove rows (genes) that have less, on average across individuals, 100 reads mapped per individual. 49 individuals x 100 reads = 4900 reads. A gene must have at least 4900 reads total to be included for analysis.
 
@@ -453,7 +514,7 @@ dds_sex <- DESeq(keep_sex_deseq)
 
 res_sex <- results(
     dds_sex,
-    name = "sexmale"
+    name = "sex_male_vs_female"
 )
 
 summary(res_sex)
@@ -468,11 +529,11 @@ sig_sex_deseq_down <- sig_sex_deseq[sig_sex_deseq$log2FoldChange < -1, ]
 
 cat("Sex DEG Results 0.1 (DESeq2)\n")
 cat("Total significant DEGs:", nrow(sig_sex_deseq), "\n")
-# 10146
+# 1922
 cat("Upregulated in Heat:", nrow(sig_sex_deseq_up), "\n")
-# 10100
+# 119
 cat("Downregulated in Heat:", nrow(sig_sex_deseq_down), "\n\n")
-# 46
+# 133
 
 ## Males only
 
@@ -508,7 +569,7 @@ coldata_male <- as.data.frame(colData(Counts_AB_male))
 dds_male <- DESeqDataSetFromMatrix(
   countData = counts_male,
   colData   = coldata_male,
-  design    = ~ 0 + treatment
+  design    = ~ treatment
 )
 
 # Perform a pre-filtering to remove rows (genes) that have less, on average across individuals, 100 reads mapped per individual. 20 individuals x 100 reads = 2000 reads. A gene must have at least 2000 reads total to be included for analysis.
@@ -520,9 +581,8 @@ cat("Genes after filtering:", nrow(keep_male_deseq), "\n\n")
 dds_male <- DESeq(keep_male_deseq)
 
 res_male <- results(
-  dds_male,
-  contrast = c("treatment", "Heat", "Control"),
-  alpha    = 0.05
+    dds_male,
+    name = "treatment_Heat_vs_Control"
 )
 
 summary(res_male)
@@ -602,10 +662,10 @@ coldata_female <- as.data.frame(colData(Counts_AB_Female))
 dds_female <- DESeqDataSetFromMatrix(
   countData = counts_female,
   colData   = coldata_female,
-  design    = ~ 0 + treatment
+  design    = ~ treatment
 )
 
-# Perform a pre-filtering to remove rows (genes) that have less, on average across individuals, 100 reads mapped per individual. 29 individuals x 100 reads = 2900 reads. A gene must have at least 2000 reads total to be included for analysis.
+# Perform a pre-filtering to remove rows (genes) that have less, on average across individuals, 100 reads mapped per individual. 29 individuals x 100 reads = 2900 reads. A gene must have at least 2900 reads total to be included for analysis.
 
 keep_female_deseq <- dds_female[ rowSums(counts(dds_female)) > 2900, ]
 cat("Genes after filtering:", nrow(keep_female_deseq), "\n\n")
@@ -614,9 +674,8 @@ cat("Genes after filtering:", nrow(keep_female_deseq), "\n\n")
 dds_female <- DESeq(keep_female_deseq)
 
 res_female <- results(
-  dds_female,
-  contrast = c("treatment", "Heat", "Control"),
-  alpha    = 0.05
+    dds_female,
+    name = "treatment_Heat_vs_Control"
 )
 
 summary(res_female)
