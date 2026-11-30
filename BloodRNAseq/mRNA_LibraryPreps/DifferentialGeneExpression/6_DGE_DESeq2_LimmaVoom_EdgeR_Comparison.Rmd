@@ -1016,11 +1016,11 @@ dev.off()
 library(UpSetR)
 
 # Make characters - Run once & then not again
-#sig_male_deseq_up <- as.character(sig_male_deseq_up$Gene_ID)
-#sig_female_deseq_up <- as.character(sig_female_deseq_up$Gene_ID)
+sig_male_deseq_up <- as.character(sig_male_deseq_up$Gene_ID)
+sig_female_deseq_up <- as.character(sig_female_deseq_up$Gene_ID)
 
-#sig_male_deseq_down <- as.character(sig_male_deseq_down$Gene_ID)
-#sig_female_deseq_down <- as.character(sig_female_deseq_down$Gene_ID)
+sig_male_deseq_down <- as.character(sig_male_deseq_down$Gene_ID)
+sig_female_deseq_down <- as.character(sig_female_deseq_down$Gene_ID)
 
 # Build lists
 up_list <- list(

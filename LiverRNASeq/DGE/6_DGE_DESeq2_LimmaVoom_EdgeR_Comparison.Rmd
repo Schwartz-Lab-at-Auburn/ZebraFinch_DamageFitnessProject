@@ -341,7 +341,7 @@ v_female <- voom(dge_AB_Female_voom, design_female_voom, plot = TRUE)
 dds_interaction <- DESeqDataSetFromMatrix(
   countData = Raw_Counts_AB,
   colData   = ZF_Liver_sample_list,
-  design    = ~ 0 + treatment + sex + treatment:sex
+  design    = ~ treatment + sex + treatment:sex
 )
 
 # Perform a pre-filtering to remove rows (genes) that have less, on average across individuals, 100 reads mapped per individual. 40 individuals x 100 reads = 4000 reads. A gene must have at least 4900 reads total to be included for analysis.
@@ -406,7 +406,7 @@ cat("Downregulated in Heat:", nrow(stringent_sig_int_deseq_down), "\n\n")
 dds_trt <- DESeqDataSetFromMatrix(
   countData = Raw_Counts_AB,
   colData   = ZF_Liver_sample_list,
-  design    = ~ 0 + treatment)
+  design    = ~ treatment)
 
 # Perform a pre-filtering to remove rows (genes) that have less, on average across individuals, 100 reads mapped per individual. 40 individuals x 100 reads = 4000 reads. A gene must have at least 4900 reads total to be included for analysis.
 
@@ -418,7 +418,7 @@ dds_trt <- DESeq(keep_trt_deseq)
 
 res_trt <- results(
     dds_trt,
-    name = "treatmentHeat"
+    name = "treatment_Heat_vs_Control"
 )
 
 summary(res_trt)
@@ -433,11 +433,11 @@ sig_trt_deseq_down <- sig_trt_deseq[sig_trt_deseq$log2FoldChange < -1, ]
 
 cat("Treatment DEG Results 0.1 (DESeq2)\n")
 cat("Total significant DEGs:", nrow(sig_trt_deseq), "\n")
-# 12588
+# 2815
 cat("Upregulated in Heat:", nrow(sig_trt_deseq_up), "\n")
-# 12588
+# 170
 cat("Downregulated in Heat:", nrow(sig_trt_deseq_down), "\n\n")
-# 0
+# 91
 
 ## Full dataset - sex
 
@@ -445,7 +445,7 @@ cat("Downregulated in Heat:", nrow(sig_trt_deseq_down), "\n\n")
 dds_sex <- DESeqDataSetFromMatrix(
   countData = Raw_Counts_AB,
   colData   = ZF_Liver_sample_list,
-  design    = ~ 0 + sex)
+  design    = ~ sex)
 
 # Perform a pre-filtering to remove rows (genes) that have less, on average across individuals, 100 reads mapped per individual. 40 individuals x 100 reads = 4000 reads. A gene must have at least 4900 reads total to be included for analysis.
 
@@ -457,7 +457,7 @@ dds_sex <- DESeq(keep_sex_deseq)
 
 res_sex <- results(
     dds_sex,
-    name = "sexmale"
+    name = "sex_male_vs_female"
 )
 
 summary(res_sex)
@@ -472,11 +472,11 @@ sig_sex_deseq_down <- sig_sex_deseq[sig_sex_deseq$log2FoldChange < -1, ]
 
 cat("Sex DEG Results 0.1 (DESeq2)\n")
 cat("Total significant DEGs:", nrow(sig_sex_deseq), "\n")
-# 12580
+# 720
 cat("Upregulated in Heat:", nrow(sig_sex_deseq_up), "\n")
-# 12536
+# 112
 cat("Downregulated in Heat:", nrow(sig_sex_deseq_down), "\n\n")
-# 44
+# 79
 
 ## Males only
 
@@ -512,7 +512,7 @@ coldata_male <- as.data.frame(colData(Counts_AB_male))
 dds_male <- DESeqDataSetFromMatrix(
   countData = counts_male,
   colData   = coldata_male,
-  design    = ~ 0 + treatment
+  design    = ~ treatment
 )
 
 # Perform a pre-filtering to remove rows (genes) that have less, on average across individuals, 100 reads mapped per individual. 20 individuals x 100 reads = 2000 reads. A gene must have at least 4900 reads total to be included for analysis.
@@ -524,9 +524,8 @@ cat("Genes after filtering:", nrow(keep_male_deseq), "\n\n")
 dds_male <- DESeq(keep_male_deseq)
 
 res_male <- results(
-  dds_male,
-  contrast = c("treatment", "Heat", "Control"),
-  alpha    = 0.05
+    dds_male,
+    name = "treatment_Heat_vs_Control"
 )
 
 summary(res_male)
@@ -547,11 +546,11 @@ sig_male_deseq_down <- sig_male_deseq[sig_male_deseq$log2FoldChange < -1, ]
 
 cat("Male-Only DEG Results 0.1 (DESeq2)\n")
 cat("Total significant DEGs:", nrow(sig_male_deseq), "\n")
-# 1390
+# 1393
 cat("Upregulated in Heat:", nrow(sig_male_deseq_up), "\n")
 # 129
 cat("Downregulated in Heat:", nrow(sig_male_deseq_down), "\n\n")
-# 92
+# 95
 
 stringent_sig_male_deseq      <- DEG_male_deseq[DEG_male_deseq$padj < 0.05, ]
 stringent_sig_male_deseq_up   <- stringent_sig_male_deseq[stringent_sig_male_deseq$log2FoldChange > 1, ]
@@ -559,7 +558,7 @@ stringent_sig_male_deseq_down <- stringent_sig_male_deseq[stringent_sig_male_des
 
 cat("Male-Only DEG Results 0.05 (DESeq2)\n")
 cat("Total significant DEGs:", nrow(stringent_sig_male_deseq), "\n")
-# 945
+# 942
 cat("Upregulated in Heat:", nrow(stringent_sig_male_deseq_up), "\n")
 # 106
 cat("Downregulated in Heat:", nrow(stringent_sig_male_deseq_down), "\n\n")
@@ -605,7 +604,7 @@ coldata_female <- as.data.frame(colData(Counts_AB_Female))
 dds_female <- DESeqDataSetFromMatrix(
   countData = counts_female,
   colData   = coldata_female,
-  design    = ~ 0 + treatment
+  design    = ~ treatment
 )
 
 # Perform a pre-filtering to remove rows (genes) that have less, on average across individuals, 100 reads mapped per individual. 20 individuals x 100 reads = 2000 reads. A gene must have at least 4900 reads total to be included for analysis.
@@ -617,9 +616,8 @@ cat("Genes after filtering:", nrow(keep_female_deseq), "\n\n")
 dds_female <- DESeq(keep_female_deseq)
 
 res_female <- results(
-  dds_female,
-  contrast = c("treatment", "Heat", "Control"),
-  alpha    = 0.05
+    dds_female,
+    name = "treatment_Heat_vs_Control"
 )
 
 summary(res_female)
@@ -1308,7 +1306,7 @@ pheatmap(
   # Do NOT cluster columns; preserve biological grouping
   cluster_cols = FALSE,
   
-  show_rownames = FALSE,
+  show_rownames = TRUE,
   show_colnames = FALSE,
   
   fontsize_row = 8,
