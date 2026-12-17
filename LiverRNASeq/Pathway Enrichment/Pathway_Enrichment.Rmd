@@ -101,8 +101,11 @@ DEG_int_deseq <- read.csv(CONFIG$int_csv, stringsAsFactors = FALSE)
 
 
 cat("Male DEG rows loaded:",   nrow(DEG_male_deseq),   "\n")
+# 11306
 cat("Female DEG rows loaded:", nrow(DEG_female_deseq), "\n")
+# 11362
 cat("Interaction DEG rows loaded", nrow(DEG_int_deseq), "\n")
+# 12597
 
 stopifnot("log2FoldChange" %in% colnames(DEG_male_deseq))
 stopifnot("log2FoldChange" %in% colnames(DEG_female_deseq))
@@ -158,18 +161,27 @@ DEG_int_deseq$Entrez    <- map_ZF$entrezgene_id[match(DEG_int_deseq$Symbol, map_
 
 cat("Male mapping results:\n")
 cat("  Total DEGs:", nrow(DEG_male_deseq), "\n")
+# 11306
 cat("  With Entrez IDs:", sum(!is.na(DEG_male_deseq$Entrez)), "\n")
+# 8131
 cat("  Success rate:", round(sum(!is.na(DEG_male_deseq$Entrez)) / nrow(DEG_male_deseq) * 100, 1), "%\n\n")
+# 71.9%
 
 cat("Female mapping results:\n")
 cat("  Total DEGs:", nrow(DEG_female_deseq), "\n")
+# 11362
 cat("  With Entrez IDs:", sum(!is.na(DEG_female_deseq$Entrez)), "\n")
+# 8138
 cat("  Success rate:", round(sum(!is.na(DEG_female_deseq$Entrez)) / nrow(DEG_female_deseq) * 100, 1), "%\n\n")
+# 71.6%
 
 cat("Interaction mapping results:\n")
 cat("  Total DEGs:", nrow(DEG_int_deseq), "\n")
+# 12597
 cat("  With Entrez IDs:", sum(!is.na(DEG_int_deseq$Entrez)), "\n")
+# 8708
 cat("  Success rate:", round(sum(!is.na(DEG_int_deseq$Entrez)) / nrow(DEG_int_deseq) * 100, 1), "%\n\n")
+# 71.6%
 
 ```
 
