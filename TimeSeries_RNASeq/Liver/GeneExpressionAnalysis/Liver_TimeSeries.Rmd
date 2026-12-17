@@ -1,0 +1,934 @@
+---
+title: "Liver Time-Series (A–E)"
+author: "Ali Amer"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+---
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 8, fig.height = 6)
+```
+
+Order of the document:
+
+1. Shared data prep, filtering, VST and sample QC
+2. k-means on z-scored group means. 
+3. k-means on log2 fold-change profiles relative to Control
+4. WGCNA co-expression modules
+5. Agreement between the two methods
+
+
+# Libraries
+
+```{r libraries}
+rm(list = ls(all = TRUE))
+
+# BiocManager::install("apeglm")
+
+library(DESeq2)
+library(cluster)
+library(ggplot2)
+library(WGCNA)
+library(apeglm)
+
+cor <- stats::cor
+```
+
+# Directories
+
+```{r dirs}
+results_dir <- "Results_Clustering"
+res_slash   <- paste0(results_dir, "/")
+
+dir.create(results_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(paste0(res_slash, "figures"), showWarnings = FALSE)
+dir.create(paste0(res_slash, "tables"),  showWarnings = FALSE)
+```
+
+# Load data and build the metadata table
+
+```{r load-metadata}
+Raw_Counts <- read.csv("ZF_Liver_rawgene_count_matrix.csv", row.names = 1,
+                       check.names = FALSE)
+MasterSpreadsheet <- read.csv("AHDB_Exp1_MasterSpreadSheet.csv",
+                              check.names = TRUE)
+
+samples <- colnames(Raw_Counts)
+cat("Samples in count matrix:", length(samples), "\n")
+
+# Band ID out of the sample name, whatever follows it
+band_pat <- "^ZF_(\\d+).*$"
+bad <- samples[!grepl(band_pat, samples)]
+if (length(bad)) {
+  stop("Sample names not matching 'ZF_<band>...': ",
+       paste(utils::head(bad, 10), collapse = ", "))
+}
+
+meta <- data.frame(
+  RNAseq_Sample_ID = samples,
+  ID_Band          = as.numeric(sub(band_pat, "\\1", samples))
+)
+stopifnot(!any(duplicated(meta$ID_Band)))
+
+bird_info <- unique(MasterSpreadsheet[, c("ID_Band", "Treatment", "Sex")])
+stopifnot(!any(duplicated(bird_info$ID_Band)))
+
+missing_birds <- setdiff(meta$ID_Band, bird_info$ID_Band)
+if (length(missing_birds)) {
+  stop("Bands in the count matrix but not in the master: ",
+       paste(missing_birds, collapse = ", "))
+}
+
+meta <- merge(meta, bird_info, by = "ID_Band", all.x = TRUE)
+stopifnot(!anyNA(meta$Treatment), !anyNA(meta$Sex))
+
+cat("\nTreatment x sex (all sequenced samples):\n")
+print(table(meta$Treatment, meta$Sex))
+
+# Females only
+n_before <- nrow(meta)
+meta <- meta[meta$Sex == "F", ]
+cat("\nDropped", n_before - nrow(meta), "males;", nrow(meta), "retained\n")
+
+cat("\nFemales per treatment:\n")
+print(table(meta$Treatment))
+```
+
+
+# Timepoint coding
+
+```{r group-assign}
+# Hours since the start of heat exposure. Control at 0, heat lasted 5 h.
+time_map <- c(A = 0,            # control, never heated
+              B = 5,            # end of heat exposure
+              C = 5 + 2,        # +2 h recovery
+              D = 5 + 24,       # +24 h recovery
+              E = 5 + 24 * 14)  # +2 wk recovery
+
+meta$Group <- factor(as.character(meta$Treatment), levels = names(time_map))
+meta$Hours <- time_map[as.character(meta$Group)]
+stopifnot(!anyNA(meta$Hours))
+
+meta$logHours <- log1p(meta$Hours)
+
+meta <- meta[order(meta$Hours, meta$ID_Band), ]
+rownames(meta) <- meta$RNAseq_Sample_ID
+
+cat("Samples:", nrow(meta), "| Birds:", length(unique(meta$ID_Band)), "\n")
+print(table(meta$Group))
+stopifnot(all(table(meta$ID_Band) == 1))   # one sample per bird
+```
+
+# Collapse gene IDs to symbols, then filter
+
+```{r collapse-filter}
+cnt <- as.matrix(Raw_Counts[, rownames(meta), drop = FALSE])
+cat("Gene IDs in count matrix:", nrow(cnt), "\n")
+
+# Collapse gene-SYM|... IDs to bare symbols
+
+cnt <- rowsum(cnt, group = sub("^gene-([^|]+)\\|.*$", "\\1", rownames(cnt)),
+              reorder = FALSE)
+cat("After collapsing to symbols:", nrow(cnt), "\n")
+
+# Expression filter: 100 reads per bird
+MIN_READS_PER_BIRD <- 100
+min_counts <- MIN_READS_PER_BIRD * ncol(cnt)
+cat("Filter threshold: rowSums >=", min_counts,
+    "(", MIN_READS_PER_BIRD, "reads x", ncol(cnt), "birds )\n")
+
+keep_genes <- rowSums(cnt) >= min_counts
+cnt_f <- cnt[keep_genes, , drop = FALSE]
+cat("Genes after filtering:", nrow(cnt_f),
+    sprintf("(%.1f%% retained)\n", 100 * mean(keep_genes)))
+
+# Gene IDs in count matrix: 23511
+# After collapsing to symbols: 23511
+# Filter threshold: rowSums >= 4900 ( 100 reads x 49 birds )
+# Genes after filtering: 10405 (44.3% retained)
+
+write.csv(meta, paste0(res_slash, "tables/sample_key.csv"), row.names = FALSE)
+```
+
+# Variance-stabilising transform
+
+```{r vst}
+dds <- DESeqDataSetFromMatrix(countData = cnt_f,
+                              colData   = meta,
+                              design    = ~ Group)
+
+dds <- estimateSizeFactors(dds)
+
+vsd  <- vst(dds, blind = FALSE)
+
+expr <- assay(vsd)
+cat("VST matrix:", nrow(expr), "genes x", ncol(expr), "samples\n")
+
+# WGCNA wants samples in rows, genes in columns
+datExpr <- t(expr)
+stopifnot(identical(rownames(datExpr), rownames(meta)))
+
+plot_meansd <- function() {
+  plot(rowMeans(expr), apply(expr, 1, sd), pch = 16, cex = 0.3,
+       col = rgb(0, 0, 0, 0.2), xlab = "mean VST expression", ylab = "SD",
+       main = "Mean-variance after VST (should be roughly flat)")
+}
+png(paste0(res_slash, "figures/00_mean_sd.png"), width = 700, height = 500)
+plot_meansd(); dev.off()
+plot_meansd()
+
+sd_gene <- apply(expr, 1, sd)
+top_var <- data.frame(gene = rownames(expr), mean = rowMeans(expr), sd = sd_gene)
+cat("\nHighest-SD genes:\n")
+print(head(top_var[order(-top_var$sd), ], 15), row.names = FALSE, digits = 3)
+```
+
+# Sample quality
+
+```{r sample-qc, fig.height=5}
+
+gsg <- goodSamplesGenes(datExpr, verbose = 3)
+if (!gsg$allOK) {
+  cat("Removing", sum(!gsg$goodGenes), "genes and",
+      sum(!gsg$goodSamples), "samples flagged by goodSamplesGenes()\n")
+  datExpr <- datExpr[gsg$goodSamples, gsg$goodGenes]
+  meta    <- meta[gsg$goodSamples, ]
+}
+cat("After QC:", nrow(datExpr), "samples x", ncol(datExpr), "genes\n")
+
+sampleTree <- hclust(dist(datExpr), method = "average")
+grp_col    <- labels2colors(as.integer(meta$Group))
+
+png(paste0(res_slash, "figures/01_sample_dendrogram.png"),
+    width = 1100, height = 600)
+plotDendroAndColors(sampleTree, colors = grp_col, groupLabels = "Group (A-E)",
+                    main = "Sample clustering (average linkage, Euclidean on VST)")
+dev.off()
+plotDendroAndColors(sampleTree, colors = grp_col, groupLabels = "Group (A-E)",
+                    main = "Sample clustering (average linkage, Euclidean on VST)")
+
+expr  <- t(datExpr)
+cnt_f <- cnt_f[colnames(datExpr), rownames(meta), drop = FALSE]
+dds   <- dds[colnames(datExpr), rownames(meta)]
+
+dds <- estimateSizeFactors(dds)
+
+nSamples <- nrow(datExpr)
+nGenes   <- ncol(datExpr)
+cat("Final:", nSamples, "samples x", nGenes, "genes\n")
+```
+
+
+# Part 1 — k-means on z-scored group means
+
+
+## Build the z-scored matrix
+
+```{r z-input}
+
+km_mat <- log2(counts(dds, normalized = TRUE) + 1)
+
+# Average replicates within each group
+km_grp <- t(apply(km_mat, 1, function(y) tapply(y, meta$Group, mean)))
+km_grp <- km_grp[, levels(meta$Group), drop = FALSE]
+
+# Z-score each gene across groups
+flat <- apply(km_grp, 1, sd) == 0
+if (any(flat)) cat("Dropped", sum(flat), "genes with no variance across groups\n")
+km_z <- t(scale(t(km_grp[!flat, , drop = FALSE])))
+
+cat("z-scored input:", nrow(km_z), "genes x", ncol(km_z), "groups\n")
+```
+
+## Elbow and silhouette
+
+```{r z-sweep}
+K_RANGE   <- 2:20
+SIL_MAX_N <- 10000
+
+sweep_k <- function(mat, k_range = K_RANGE, sil_max = SIL_MAX_N, seed = 42) {
+  set.seed(seed)
+  idx <- seq_len(nrow(mat))
+  if (nrow(mat) > sil_max) {
+    idx <- sort(sample(nrow(mat), sil_max))
+    cat("Silhouette computed on a random subsample of", sil_max, "genes\n")
+  }
+  d <- dist(mat[idx, , drop = FALSE])
+  do.call(rbind, lapply(k_range, function(k) {
+    set.seed(seed)
+    fit <- kmeans(mat, centers = k, nstart = 50, iter.max = 500)
+    lab <- fit$cluster[idx]
+    sw  <- if (length(unique(lab)) < 2) NA_real_
+           else mean(silhouette(lab, d)[, "sil_width"])
+    data.frame(k = k, tot_withinss = fit$tot.withinss, sil_width = sw,
+               smallest_cluster = min(fit$size))
+  }))
+}
+
+plot_sweep <- function(sw, label) {
+  par(mfrow = c(1, 2))
+  plot(sw$k, sw$tot_withinss, type = "b", pch = 16,
+       xlab = "k", ylab = "total within-cluster SS",
+       main = paste("Elbow -", label))
+  plot(sw$k, sw$sil_width, type = "b", pch = 16,
+       xlab = "k", ylab = "average silhouette width",
+       main = paste("Silhouette -", label))
+  par(mfrow = c(1, 1))
+}
+
+z_sweep <- sweep_k(km_z)
+print(z_sweep, row.names = FALSE, digits = 4)
+write.csv(z_sweep, paste0(res_slash, "tables/sweep_zscored.csv"),
+          row.names = FALSE)
+
+png(paste0(res_slash, "figures/02_zscore_elbow_silhouette.png"),
+    width = 1100, height = 500); plot_sweep(z_sweep, "z-scored means"); dev.off()
+plot_sweep(z_sweep, "z-scored means")
+
+cat("\nSilhouette maximum at k =", z_sweep$k[which.max(z_sweep$sil_width)],
+    "with width", round(max(z_sweep$sil_width, na.rm = TRUE), 3), "\n")
+cat("Silhouette at k = 10:",
+    round(z_sweep$sil_width[z_sweep$k == 10], 3), "\n")
+
+```
+
+
+# Part 2 — k-means on log2 fold-change profiles
+
+Each gene is described by four numbers: its log2 fold change at B, C, D and E
+relative to Control A.
+
+```{r lfc-compute}
+
+dds_w <- DESeq(dds, quiet = TRUE)
+print(resultsNames(dds_w))
+
+
+if (!requireNamespace("apeglm", quietly = TRUE)) {
+  stop("Install apeglm before running LFC clustering: BiocManager::install(\"apeglm\")")
+}
+SHRINK <- "apeglm"
+cat("Shrinkage estimator:", SHRINK, "\n")
+
+cf  <- paste0("Group_", setdiff(levels(meta$Group), "A"), "_vs_A")
+lfc <- sapply(cf, function(x)
+  lfcShrink(dds_w, coef = x, type = SHRINK, quiet = TRUE)$log2FoldChange)
+rownames(lfc) <- rownames(dds_w)
+colnames(lfc) <- setdiff(levels(meta$Group), "A")
+
+lfc <- lfc[complete.cases(lfc), , drop = FALSE]
+cat("LFC matrix:", nrow(lfc), "genes x", ncol(lfc), "contrasts\n")
+print(summary(lfc), digits = 3)
+write.csv(lfc, paste0(res_slash, "tables/lfc_vs_control.csv"))
+```
+
+## Recovery contrasts: each recovery group against Heat
+
+```{r lfc-recovery}
+# Each recovery group tested against B, not against control, so a negative
+# log2 fold change means the gene has come back down since the heat exposure
+rec <- c("C", "D", "E")
+
+res_rec <- lapply(rec, function(g)
+  results(dds_w, contrast = c("Group", g, "B")))
+names(res_rec) <- paste0(rec, "_vs_B")
+
+for (nm in names(res_rec)) {
+  r <- res_rec[[nm]]
+  cat(nm, ": ", sum(r$padj < 0.05, na.rm = TRUE),
+      " genes differ from Heat (padj < 0.05)\n", sep = "")
+  write.csv(as.data.frame(r[order(r$padj), ]),
+            paste0(res_slash, "tables/DESeq2_", nm, ".csv"))
+}
+```
+
+## Keep genes that move
+
+```{r lfc-filter}
+
+LFC_MIN <- 0.5
+
+max_abs <- apply(abs(lfc), 1, max)
+keep_lfc <- max_abs >= LFC_MIN
+lfc_f <- lfc[keep_lfc, , drop = FALSE]
+
+cat("Genes entering k-means:", nrow(lfc_f), "of", nrow(lfc),
+    sprintf("(%.1f%%)\n", 100 * mean(keep_lfc)))
+
+# Genes entering k-means: 918 of 10405 (8.8%)
+
+png(paste0(res_slash, "figures/03_lfc_magnitude.png"), width = 700, height = 500)
+hist(max_abs, breaks = 80, col = "grey70", border = NA,
+     xlab = "max |log2 fold change| across B-E", main = "Response magnitude")
+abline(v = LFC_MIN, col = "red", lty = 2); dev.off()
+hist(max_abs, breaks = 80, col = "grey70", border = NA,
+     xlab = "max |log2 fold change| across B-E", main = "Response magnitude")
+abline(v = LFC_MIN, col = "red", lty = 2)
+```
+
+## Elbow and silhouette
+
+```{r lfc-sweep}
+
+lfc_sweep <- sweep_k(lfc_f)
+print(lfc_sweep, row.names = FALSE, digits = 4)
+write.csv(lfc_sweep, paste0(res_slash, "tables/sweep_lfc.csv"),
+          row.names = FALSE)
+
+png(paste0(res_slash, "figures/04_lfc_elbow_silhouette.png"),
+    width = 1100, height = 500); plot_sweep(lfc_sweep, "LFC vs control"); dev.off()
+plot_sweep(lfc_sweep, "LFC vs control")
+
+k_sil_best <- lfc_sweep$k[which.max(lfc_sweep$sil_width)]
+cat("\nSilhouette maximum at k =", k_sil_best,
+    "with width", round(max(lfc_sweep$sil_width, na.rm = TRUE), 3), "\n")
+```
+
+## Trajectory plots across candidate k
+
+```{r lfc-preview, fig.height=8}
+# Control was added back as a zero column for display only; it is not clustered
+group_labels <- c(A = "Control", B = "Heat", C = "2 HR",
+                  D = "24 HR", E = "2 WK")
+
+plot_lfc_traj <- function(cl, k) {
+  mat  <- cbind(A = 0, lfc_f)
+  long <- data.frame(
+    gene    = rep(rownames(mat), times = ncol(mat)),
+    Group   = factor(rep(colnames(mat), each = nrow(mat)),
+                     levels = names(time_map)),
+    lfc     = as.vector(mat),
+    cluster = factor(rep(cl, times = ncol(mat))))
+
+  ggplot(long, aes(Group, lfc, group = gene)) +
+    geom_hline(yintercept = 0, colour = "grey60", linewidth = 0.4) +
+    geom_line(alpha = 0.03, colour = "grey40") +
+    stat_summary(aes(group = cluster), fun = mean, geom = "line",
+                 colour = "#1f78b4", linewidth = 1.1) +
+    facet_wrap(~ cluster) +
+    scale_x_discrete(labels = group_labels) +
+    labs(x = "treatment group",
+         y = "log2 fold change vs control",
+         title = paste0("LFC trajectories, k = ", k)) +
+    theme_bw(base_size = 11)
+}
+
+K_PREVIEW <- intersect(c(4, 6, 8, 10, 12), K_RANGE)
+for (k in K_PREVIEW) {
+  set.seed(42)
+  fit_k <- kmeans(lfc_f, centers = k, nstart = 50, iter.max = 500)
+  p_k <- plot_lfc_traj(fit_k$cluster, k)
+  ggsave(sprintf("%sfigures/05_lfc_trajectories_k%02d.png", res_slash, k),
+         p_k, width = 12, height = 8, dpi = 200)
+  print(p_k)
+}
+```
+
+## Final fit
+
+```{r lfc-final, fig.height=8}
+
+K_FINAL <- 6
+
+set.seed(42)
+km_fit <- kmeans(lfc_f, centers = K_FINAL, nstart = 50, iter.max = 500)
+
+cat("k =", K_FINAL, "| between/total SS:",
+    round(km_fit$betweenss / km_fit$totss, 3), "\n")
+print(km_fit$size)
+
+p_km <- plot_lfc_traj(km_fit$cluster, K_FINAL)
+ggsave(paste0(res_slash, "figures/06_lfc_trajectories_final.png"), p_km,
+       width = 12, height = 8, dpi = 200)
+print(p_km)
+
+km_assign <- data.frame(
+  gene     = rownames(lfc_f),
+  kmeans_K = km_fit$cluster,
+  max_abs_lfc = apply(abs(lfc_f), 1, max),
+  dist_to_centroid = sqrt(rowSums(
+    (lfc_f - km_fit$centers[km_fit$cluster, , drop = FALSE])^2)),
+  stringsAsFactors = FALSE)
+write.csv(km_assign, paste0(res_slash, "tables/kmeans_clusters.csv"),
+          row.names = FALSE)
+
+# Mean profile per cluster, the table to describe in the results
+cl_summary <- data.frame(cluster = seq_len(K_FINAL),
+                         n = as.integer(km_fit$size),
+                         round(km_fit$centers, 3))
+print(cl_summary, row.names = FALSE)
+write.csv(cl_summary, paste0(res_slash, "tables/kmeans_cluster_profiles.csv"),
+          row.names = FALSE)
+```
+
+## Centroid redundancy
+
+```{r lfc-centroids, fig.height=5}
+
+CENTROID_R_CUT <- 0.95
+
+cent_cor <- cor(t(km_fit$centers))
+dup <- which(cent_cor > CENTROID_R_CUT & upper.tri(cent_cor), arr.ind = TRUE)
+
+if (nrow(dup)) {
+  cat("Centroid pairs with r >", CENTROID_R_CUT, ":\n")
+  print(data.frame(cluster_a = dup[, 1], cluster_b = dup[, 2],
+                   r = round(cent_cor[dup], 3)), row.names = FALSE)
+} else {
+  cat("No centroid pair exceeds r =", CENTROID_R_CUT, "\n")
+}
+write.csv(round(cent_cor, 3),
+          paste0(res_slash, "tables/kmeans_centroid_correlations.csv"))
+
+cent_long <- data.frame(
+  cluster  = factor(rep(seq_len(nrow(km_fit$centers)), times = ncol(km_fit$centers))),
+  Group    = factor(rep(colnames(km_fit$centers), each = nrow(km_fit$centers)),
+                    levels = names(time_map)),
+  centroid = as.vector(km_fit$centers))
+
+p_cent <- ggplot(cent_long, aes(Group, cluster, fill = centroid)) +
+  geom_tile() +
+  scale_fill_gradient2(low = "#2166ac", mid = "white", high = "#b2182b",
+                     midpoint = 0, limits = c(-1.5, 1.5),
+                     oob = scales::squish) +
+  labs(x = "timepoint", y = "cluster", fill = "log2 FC",
+       title = paste0("Cluster centroids, k = ", K_FINAL)) +
+  theme_minimal(base_size = 11)
+ggsave(paste0(res_slash, "figures/07_lfc_centroid_heatmap.png"), p_cent,
+       width = 6, height = 5, dpi = 200)
+print(p_cent)
+```
+
+
+# Part 3 — WGCNA co-expression modules
+
+```{r wgcna-setup}
+
+cor <- WGCNA::cor
+
+allowWGCNAThreads(nThreads = 4)
+```
+
+## Soft-thresholding power
+
+```{r soft-threshold, fig.height=5}
+
+NETWORK_TYPE <- "signed"
+COR_TYPE     <- "pearson"
+MAX_P_OUT    <- 1
+
+powers <- c(1:10, seq(12, 30, by = 2))
+
+sft <- pickSoftThreshold(
+  datExpr,
+  powerVector = powers,
+  networkType = NETWORK_TYPE,
+  corFnc      = if (COR_TYPE == "bicor") bicor else cor,
+  corOptions  = if (COR_TYPE == "bicor") list(maxPOutliers = MAX_P_OUT) else list(),
+  RsquaredCut = 0.80,
+  verbose     = 5)
+
+print(sft$fitIndices[, c("Power", "SFT.R.sq", "slope", "mean.k.",
+                         "median.k.", "max.k.")])
+
+plot_sft <- function() {
+  par(mfrow = c(1, 2))
+  plot(sft$fitIndices$Power,
+       -sign(sft$fitIndices$slope) * sft$fitIndices$SFT.R.sq,
+       xlab = "Soft-threshold power", ylab = "Scale-free topology R^2",
+       type = "n", main = "Scale independence")
+  text(sft$fitIndices$Power,
+       -sign(sft$fitIndices$slope) * sft$fitIndices$SFT.R.sq,
+       labels = sft$fitIndices$Power, col = "red")
+  abline(h = 0.80, col = "blue", lty = 2)
+  plot(sft$fitIndices$Power, sft$fitIndices$mean.k.,
+       xlab = "Soft-threshold power", ylab = "Mean connectivity",
+       type = "n", main = "Mean connectivity")
+  text(sft$fitIndices$Power, sft$fitIndices$mean.k.,
+       labels = sft$fitIndices$Power, col = "red")
+  par(mfrow = c(1, 1))
+}
+
+png(paste0(res_slash, "figures/08_soft_threshold.png"),
+    width = 1100, height = 500); plot_sft(); dev.off()
+plot_sft()
+```
+
+```{r pick-power}
+fallback_power <- function(n, networkType) {
+  signedish <- grepl("signed", networkType)
+  tbl <- data.frame(max_n    = c(19, 30, 40, Inf),
+                    unsigned = c(9, 8, 7, 6),
+                    signed   = c(18, 16, 14, 12))
+  i <- which(n <= tbl$max_n)[1]
+  if (signedish) tbl$signed[i] else tbl$unsigned[i]
+}
+
+if (!is.na(sft$powerEstimate)) {
+  softPower <- sft$powerEstimate
+  cat("Power from scale-free criterion (R^2 >= 0.80):", softPower, "\n")
+} else {
+  softPower <- fallback_power(nSamples, NETWORK_TYPE)
+  cat("No power reached R^2 >= 0.80. Using WGCNA's sample-size default for",
+      NETWORK_TYPE, "with n =", nSamples, ":", softPower, "\n")
+}
+
+cat("Mean connectivity at power", softPower, ":",
+    round(sft$fitIndices$mean.k.[sft$fitIndices$Power == softPower], 1), "\n")
+```
+
+## Module detection
+
+```{r blockwise}
+
+cat("Single-block TOM would be ~", round(nGenes^2 * 8 / 1024^3, 2),
+    "GB; x2 for adjacency + TOM.\n")
+cat("blockSize() suggests a max block of",
+    blockSize(nGenes, rectangularBlocks = TRUE, maxMemoryAllocation = 4e9), "\n")
+
+MAX_BLOCK     <- max(nGenes, 20000)
+MIN_MOD_SIZE  <- min(20, nGenes / 2)
+
+net <- blockwiseModules(
+  datExpr,
+
+  # network construction
+  power              = softPower,       
+  networkType        = NETWORK_TYPE,   
+  corType            = COR_TYPE,        
+  maxPOutliers       = MAX_P_OUT,       
+  TOMType            = "signed",        
+  TOMDenom           = "min",           
+
+  # blocking
+  maxBlockSize       = MAX_BLOCK,       
+  blocks             = NULL,            
+
+  # tree cut and module definition
+  deepSplit          = 2,               
+  detectCutHeight    = 0.995,           
+  minModuleSize      = MIN_MOD_SIZE,    
+  pamStage           = TRUE,            
+  pamRespectsDendro  = TRUE,            
+
+  # gene QC within modules
+  minCoreKME         = 0.5,             
+  minCoreKMESize     = MIN_MOD_SIZE / 3,
+  minKMEtoStay       = 0.3,             
+  reassignThreshold  = 1e-6,            
+
+  # module merging
+  mergeCutHeight     = 0.15,            
+
+  # bookkeeping
+  numericLabels      = TRUE,            
+  saveTOMs           = TRUE,
+  saveTOMFileBase    = paste0(res_slash, "blockwiseTOM"),
+  randomSeed         = 54321,           
+  verbose            = 3
+)
+
+save(net, datExpr, meta, softPower, expr, cnt_f, lfc, lfc_f, km_assign,
+     file = paste0(res_slash, "WGCNA_net.Rdata"))
+
+moduleLabels <- net$colors
+moduleColors <- labels2colors(moduleLabels)
+names(moduleColors) <- colnames(datExpr)
+
+cat("\nBlocks used:", length(net$blockGenes),
+    "| sizes:", paste(sapply(net$blockGenes, length), collapse = ", "), "\n")
+cat("Modules detected (excluding grey):",
+    length(setdiff(unique(moduleColors), "grey")), "\n\n")
+print(sort(table(moduleColors), decreasing = TRUE))
+cat("\nUnassigned (grey):", sum(moduleColors == "grey"),
+    sprintf("(%.1f%% of genes)\n", 100 * mean(moduleColors == "grey")))
+```
+
+```{r dendrogram, fig.height=6}
+png(paste0(res_slash, "figures/09_gene_dendrogram.png"),
+    width = 1200, height = 700)
+for (b in seq_along(net$dendrograms)) {
+  plotDendroAndColors(net$dendrograms[[b]], moduleColors[net$blockGenes[[b]]],
+                      "Module", dendroLabels = FALSE, hang = 0.03,
+                      addGuide = TRUE, guideHang = 0.05,
+                      main = paste0("Gene dendrogram, block ", b))
+}
+dev.off()
+plotDendroAndColors(net$dendrograms[[1]], moduleColors[net$blockGenes[[1]]],
+                    "Module", dendroLabels = FALSE, hang = 0.03,
+                    addGuide = TRUE, guideHang = 0.05,
+                    main = "Gene dendrogram and module assignment")
+```
+
+## Do the modules move across time?
+
+```{r module-trait, fig.width=9, fig.height=13}
+MEs <- moduleEigengenes(datExpr, colors = moduleColors)$eigengenes
+MEs <- orderMEs(MEs)
+stopifnot(identical(rownames(MEs), rownames(meta)))
+write.csv(MEs, paste0(res_slash, "tables/module_eigengenes.csv"))
+
+# Per-group indicators plus continuous time
+grp_ind <- model.matrix(~ 0 + Group, data = meta)
+colnames(grp_ind) <- levels(meta$Group)
+traits  <- cbind(as.data.frame(grp_ind), logHours = meta$logHours)
+
+modTraitCor <- cor(MEs, traits, use = "p")
+modTraitP   <- corPvalueStudent(modTraitCor, nSamples)
+
+# BH across every cell of the matrix, not per column
+modTraitPadj <- matrix(p.adjust(as.vector(modTraitP), method = "BH"),
+                       nrow = nrow(modTraitP), ncol = ncol(modTraitP),
+                       dimnames = dimnames(modTraitP))
+cat("Module-trait cells with BH < 0.05:", sum(modTraitPadj < 0.05),
+    "of", length(modTraitPadj), "\n")
+
+textMat <- paste0(signif(modTraitCor, 2), "\n(", signif(modTraitPadj, 1), ")")
+dim(textMat) <- dim(modTraitCor)
+
+plot_mt <- function() {
+  par(mar = c(6, 13, 3, 3))
+  labeledHeatmap(Matrix = modTraitCor, xLabels = colnames(traits),
+                 yLabels = rownames(modTraitCor),
+                 ySymbols = rownames(modTraitCor),
+                 colorLabels = FALSE, colors = blueWhiteRed(50),
+                 textMatrix = textMat, setStdMargins = FALSE,
+                 cex.text = 0.45, cex.lab.y = 0.6, zlim = c(-1, 1),
+                 main = "Module eigengene vs group / time (BH-adjusted p)")
+  par(mar = c(5, 4, 4, 2) + 0.1)
+}
+png(paste0(res_slash, "figures/10_module_trait_heatmap.png"),
+    width = 1000, height = 1800, res = 110); plot_mt(); dev.off()
+plot_mt()
+```
+
+```{r module-omnibus}
+me_stats <- do.call(rbind, lapply(colnames(MEs), function(m) {
+  y  <- MEs[[m]]
+  av <- summary(aov(y ~ meta$Group))[[1]]
+  kw <- kruskal.test(y ~ meta$Group)
+  ct <- cor.test(y, meta$logHours)
+  data.frame(module    = m,
+             n_genes   = sum(moduleColors == sub("^ME", "", m)),
+             F_value   = av[["F value"]][1],
+             p_anova   = av[["Pr(>F)"]][1],
+             p_kruskal = kw$p.value,
+             r_logtime = unname(ct$estimate),
+             p_logtime = ct$p.value,
+             stringsAsFactors = FALSE)
+}))
+
+me_stats$padj_anova   <- p.adjust(me_stats$p_anova,   method = "BH")
+me_stats$padj_kruskal <- p.adjust(me_stats$p_kruskal, method = "BH")
+me_stats$padj_logtime <- p.adjust(me_stats$p_logtime, method = "BH")
+me_stats <- me_stats[order(me_stats$p_anova), ]
+
+write.csv(me_stats, paste0(res_slash, "tables/module_time_tests.csv"),
+          row.names = FALSE)
+
+cat("Modules changing across A-E (ANOVA, BH < 0.05):",
+    sum(me_stats$padj_anova < 0.05, na.rm = TRUE), "of", nrow(me_stats), "\n\n")
+print(me_stats, row.names = FALSE, digits = 3)
+```
+
+```{r me-trajectories, fig.height=7}
+# Eigengene trajectories: mean +/- SE per group on the log time axis
+me_long <- data.frame(
+  module = rep(colnames(MEs), each = nrow(MEs)),
+  ME     = unlist(MEs, use.names = FALSE),
+  Group  = rep(meta$Group,    times = ncol(MEs)),
+  logH   = rep(meta$logHours, times = ncol(MEs))
+)
+me_long$module <- factor(me_long$module, levels = me_stats$module)
+
+sig_mods <- me_stats$module[me_stats$padj_anova < 0.05 & !is.na(me_stats$padj_anova)]
+if (!length(sig_mods)) sig_mods <- head(me_stats$module, 6)   # show the top few anyway
+
+p <- ggplot(subset(me_long, module %in% sig_mods),
+            aes(logH, ME, group = module)) +
+  geom_jitter(width = 0.05, alpha = 0.35, size = 1.2) +
+  stat_summary(fun = mean, geom = "line", linewidth = 0.9, colour = "#1f78b4") +
+  stat_summary(fun.data = mean_se, geom = "pointrange",
+               colour = "#1f78b4", size = 0.4) +
+  facet_wrap(~ module, scales = "free_y") +
+  scale_x_continuous(breaks = log1p(time_map),
+                     labels = c("A\nctrl", "B\n5h", "C\n+2h",
+                                "D\n+24h", "E\n+2wk")) +
+  labs(x = "time (log1p hours since heat onset)", y = "module eigengene",
+       title = "Module eigengene trajectories (BH < 0.05 across A-E)") +
+  theme_bw(base_size = 11)
+
+ggsave(paste0(res_slash, "figures/11_ME_trajectories.png"), p,
+       width = 11, height = 7, dpi = 200)
+print(p)
+```
+
+```{r eigengene-network, fig.height=7}
+# How the modules relate to each other, with time as an extra eigengene
+MET <- orderMEs(cbind(MEs, logHours = meta$logHours))
+png(paste0(res_slash, "figures/12_eigengene_network.png"),
+    width = 800, height = 900)
+plotEigengeneNetworks(MET, "", marDendro = c(0, 4, 2, 0),
+                      marHeatmap = c(4, 5, 1, 2), cex.lab = 0.7,
+                      xLabelsAngle = 90)
+dev.off()
+plotEigengeneNetworks(MET, "", marDendro = c(0, 4, 2, 0),
+                      marHeatmap = c(4, 5, 1, 2), cex.lab = 0.7,
+                      xLabelsAngle = 90)
+```
+
+## Module membership, hub genes, export
+
+```{r kme-hubs}
+kME <- signedKME(datExpr, MEs, outputColumnName = "kME")
+
+conn <- intramodularConnectivity.fromExpr(
+  datExpr, colors = moduleColors,
+  networkType = NETWORK_TYPE, power = softPower)
+rownames(conn) <- colnames(datExpr)
+
+gene_tab <- data.frame(
+  gene    = colnames(datExpr),
+  module  = moduleColors,
+  kME_own = vapply(seq_along(moduleColors), function(i) {
+              cn <- paste0("kME", moduleColors[i])
+              if (cn %in% colnames(kME)) kME[i, cn] else NA_real_
+            }, numeric(1)),
+  kTotal  = conn$kTotal,
+  kWithin = conn$kWithin,
+  stringsAsFactors = FALSE
+)
+gene_tab <- cbind(gene_tab, kME)
+write.csv(gene_tab, paste0(res_slash, "tables/gene_module_assignment.csv"),
+          row.names = FALSE)
+
+# Top 15 hubs per module by intramodular connectivity. Hub means central to the
+# module's co-expression, which is not the same as differentially expressed.
+hubs <- do.call(rbind, lapply(split(gene_tab, gene_tab$module), function(d) {
+  head(d[order(-d$kWithin), c("gene", "module", "kME_own", "kWithin")], 15)
+}))
+write.csv(hubs, paste0(res_slash, "tables/top_hub_genes.csv"), row.names = FALSE)
+cat("Hub genes written for", length(unique(gene_tab$module)), "modules\n")
+```
+
+## Are the time-varying genes concentrated in particular modules?
+
+```{r deseq-lrt}
+# Reuses the dispersions from the Wald fit in Part 2
+RUN_LRT <- TRUE
+
+if (RUN_LRT) {
+  dds_lrt <- nbinomLRT(dds_w, reduced = ~ 1, quiet = TRUE)
+  res_lrt <- results(dds_lrt)
+  res_lrt <- res_lrt[order(res_lrt$padj), ]
+
+  cat("Genes differing across A-E (LRT, padj < 0.1):",
+      sum(res_lrt$padj < 0.1, na.rm = TRUE), "of", nrow(res_lrt), "\n")
+  write.csv(as.data.frame(res_lrt),
+            paste0(res_slash, "tables/DESeq2_LRT_acrossTime.csv"))
+
+  tv <- rownames(res_lrt)[which(res_lrt$padj < 0.1)]
+
+  mod_tv <- data.frame(
+    module  = names(table(gene_tab$module)),
+    n_genes = as.integer(table(gene_tab$module)),
+    n_tv    = as.integer(table(factor(gene_tab$module[gene_tab$gene %in% tv],
+                                      levels = names(table(gene_tab$module)))))
+  )
+  mod_tv$pct_tv <- round(100 * mod_tv$n_tv / mod_tv$n_genes, 1)
+  N <- nrow(gene_tab); K <- length(tv)
+  mod_tv$p_hyper <- phyper(mod_tv$n_tv - 1, K, N - K, mod_tv$n_genes,
+                           lower.tail = FALSE)
+  mod_tv$padj_hyper <- p.adjust(mod_tv$p_hyper, "BH")
+  mod_tv <- mod_tv[order(mod_tv$p_hyper), ]
+  print(mod_tv, row.names = FALSE)
+  write.csv(mod_tv, paste0(res_slash, "tables/module_timevarying_enrichment.csv"),
+            row.names = FALSE)
+}
+```
+
+## Module stability
+
+```{r stability}
+RUN_STABILITY <- FALSE
+N_RUNS        <- 20
+
+if (RUN_STABILITY) {
+  cor <- WGCNA::cor
+  set.seed(1234)
+  mods_sampled <- sampledBlockwiseModules(
+    datExpr, nRuns = N_RUNS,
+    replace = TRUE, fraction = 1,            # bootstrap
+    power = softPower, networkType = NETWORK_TYPE, corType = COR_TYPE,
+    TOMType = "signed", maxBlockSize = MAX_BLOCK,
+    deepSplit = 2, minModuleSize = MIN_MOD_SIZE,
+    mergeCutHeight = 0.15, numericLabels = TRUE,
+    randomSeed = 1234, verbose = 1)
+
+  ari <- vapply(2:length(mods_sampled), function(i)
+    mclust::adjustedRandIndex(mods_sampled[[1]]$mods$colors,
+                              mods_sampled[[i]]$mods$colors), numeric(1))
+  cat("Adjusted Rand index vs full-data labels over", length(ari),
+      "bootstraps:\n"); print(summary(ari))
+  saveRDS(ari, paste0(res_slash, "tables/module_stability_ARI.rds"))
+}
+```
+
+
+```{r restore-cor}
+cor <- stats::cor      # restore cor
+```
+
+# Agreement between the clusterings
+
+```{r compare-clusterings, fig.width=11, fig.height=5}
+
+cmp <- gene_tab[, c("gene", "module")]
+cmp <- merge(cmp, km_assign[, c("gene", "kmeans_K")], by = "gene", all.x = TRUE)
+
+write.csv(cmp, paste0(res_slash, "tables/cluster_comparison.csv"),
+          row.names = FALSE)
+
+ov  <- subset(cmp, !is.na(kmeans_K))
+tab <- as.data.frame(table(cluster = ov$kmeans_K, module = ov$module))
+
+# Is each overlap larger than chance, given the cluster and module sizes?
+# Universe is the genes carrying both labels, not every gene in the matrix.
+n_tot  <- nrow(ov)
+n_clus <- as.numeric(table(ov$kmeans_K)[as.character(tab$cluster)])
+n_mod  <- as.numeric(table(ov$module)[as.character(tab$module)])
+
+tab$expected <- round(n_clus * n_mod / n_tot, 1)
+tab$p        <- phyper(tab$Freq - 1, n_mod, n_tot - n_mod, n_clus,
+                       lower.tail = FALSE)
+tab$padj     <- p.adjust(tab$p, method = "BH")
+tab$star     <- ifelse(tab$padj < 0.05, "*", "")
+
+cat("Cluster-module pairs above chance (BH < 0.05):",
+    sum(tab$padj < 0.05), "of", nrow(tab), "\n")
+print(head(tab[order(tab$padj), ], 15), row.names = FALSE, digits = 3)
+write.csv(tab, paste0(res_slash, "tables/cluster_module_enrichment.csv"),
+          row.names = FALSE)
+
+p_cmp <- ggplot(tab, aes(module, cluster, fill = Freq)) +
+  geom_tile(colour = "white") +
+  geom_text(aes(label = ifelse(Freq > 0, paste0(Freq, star), "")), size = 2.6) +
+  scale_fill_gradient(low = "white", high = "#2166ac") +
+  labs(x = "WGCNA module", y = "k-means cluster", fill = "genes",
+       title = "Genes shared between k-means clusters and WGCNA modules",
+       subtitle = "* = overlap above chance, BH < 0.05") +
+  theme_minimal(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5))
+ggsave(paste0(res_slash, "figures/13_cluster_module_overlap.png"), p_cmp,
+       width = 11, height = 5, dpi = 200)
+print(p_cmp)
+```
+
+
+```{r sessioninfo}
+sessionInfo()
+```
