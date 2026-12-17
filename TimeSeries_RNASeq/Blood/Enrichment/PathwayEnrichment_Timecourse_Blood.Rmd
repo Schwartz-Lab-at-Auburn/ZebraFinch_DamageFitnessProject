@@ -1,0 +1,415 @@
+---
+title: "Pathway enrichment of trajectory clusters"
+output: html_document
+---
+
+# Script goal
+# 1. Load the k-means cluster assignments from the time-series pipeline
+# 2. Clean gene IDs to symbols and map to Entrez via biomaRt
+# 3. Over-representation for each cluster on its own
+# 4. KEGG, GO (BP/MF/CC stacked), MSigDB Hallmark and MitoCarta3.0
+# 5. Export one table and one figure per cluster per database
+
+# Clear memory and check working directory
+
+```{r}
+
+rm(list = ls(all = TRUE))
+getwd()
+
+```
+
+# Load packages
+
+```{r}
+library(dplyr)
+library(biomaRt)
+library(clusterProfiler)
+library(AnnotationHub)
+library(ggplot2)
+library(patchwork)
+library(enrichplot)
+library(msigdbr)
+```
+
+# CONFIG
+
+```{r}
+
+CONFIG <- list(
+  # Written by the lfc-final chunk of the time-series document
+  cluster_csv  = "~/Documents/GitHub/ZebraFinch_DamageFitnessProject/TimeSeries_RNASeq/Liver/GeneExpressionAnalysis/Results_Clustering/tables/kmeans_clusters.csv",
+
+  # Every gene that entered the analysis, written by the lfc-compute chunk
+  universe_csv = "~/Documents/GitHub/ZebraFinch_DamageFitnessProject/TimeSeries_RNASeq/Liver/GeneExpressionAnalysis/Results_Clustering/tables/lfc_vs_control.csv",
+
+  # "all_tested" = background is every expressed gene
+  # "clustered"  = background is only the genes that passed the LFC filter
+  universe_scope = "all_tested",
+
+  # Ensembl BioMart
+  biomart_dataset = "tguttata_gene_ensembl",
+  biomart_version = 115,
+
+  # KEGG
+  kegg_organism = "tgu",
+  pvalue_cutoff = 0.05,
+
+  # GO via AnnotationHub OrgDb (org.Taeniopygia_guttata)
+  go_ontologies = c("BP", "MF", "CC"),
+  go_key_type   = "SYMBOL",
+  go_min_gs     = 10,
+  go_max_gs     = 500,
+  go_show_cat   = 20,
+
+  # Hallmark and MitoCarta are human sets, so finch genes are mapped to human
+  # orthologs first. "one2one" keeps only unambiguous pairs; "all" keeps every
+  # orthology type, which lets one finch gene map to several human genes.
+  ortholog_type = "one2one",
+
+  # MitoCarta
+  mitocarta_xls = "Human.MitoCarta3.0.xls",
+
+  out_dir = "Results_Clustering/enrichment"
+)
+
+dir.create(CONFIG$out_dir, recursive = TRUE, showWarnings = FALSE)
+```
+
+# Load cluster assignments and the gene universe
+
+```{r}
+clusters <- read.csv(CONFIG$cluster_csv, stringsAsFactors = FALSE)
+stopifnot(all(c("gene", "kmeans_K") %in% colnames(clusters)))
+
+universe_tab <- read.csv(CONFIG$universe_csv, row.names = 1, check.names = FALSE)
+
+# Gene IDs are already bare symbols in these files; this is a no-op if so
+clean_sym <- function(x) sub("\\|.*", "", sub("^gene-", "", x))
+
+clusters$Symbol <- clean_sym(clusters$gene)
+universe_symbol <- unique(clean_sym(rownames(universe_tab)))
+
+if (CONFIG$universe_scope == "clustered") {
+  universe_symbol <- unique(clusters$Symbol)
+}
+
+clusters$Cluster <- factor(clusters$kmeans_K,
+                           levels = sort(unique(clusters$kmeans_K)))
+
+cat("Clusters:", nlevels(clusters$Cluster), "\n")
+print(table(clusters$Cluster))
+cat("\nGenes in clusters:", nrow(clusters),
+    "| background universe:", length(universe_symbol),
+    "(", CONFIG$universe_scope, ")\n")
+```
+
+# BioMart: map symbol to Entrez
+
+```{r}
+
+mart_finch <- useEnsembl(
+  biomart = "ensembl",
+  dataset = CONFIG$biomart_dataset,
+  version = CONFIG$biomart_version
+)
+
+all_symbols <- unique(c(clusters$Symbol, universe_symbol))
+cat("Unique symbols to map:", length(all_symbols), "\n\n")
+
+map_ZF <- getBM(
+  attributes = c("external_gene_name", "entrezgene_id"),
+  filters    = "external_gene_name",
+  values     = all_symbols,
+  mart       = mart_finch
+)
+
+clusters$Entrez <- map_ZF$entrezgene_id[match(clusters$Symbol,
+                                              map_ZF$external_gene_name)]
+universe_entrez <- unique(na.omit(
+  map_ZF$entrezgene_id[match(universe_symbol, map_ZF$external_gene_name)]
+))
+
+cat("Cluster genes with Entrez IDs:", sum(!is.na(clusters$Entrez)),
+    "of", nrow(clusters),
+    sprintf("(%.1f%%)\n", 100 * mean(!is.na(clusters$Entrez))))
+cat("Universe genes with Entrez IDs:", length(universe_entrez),
+    "of", length(universe_symbol), "\n")
+```
+
+# Build the per-cluster gene lists
+
+```{r}
+entrez_by_cluster <- split(as.character(clusters$Entrez[!is.na(clusters$Entrez)]),
+                           clusters$Cluster[!is.na(clusters$Entrez)])
+entrez_by_cluster <- lapply(entrez_by_cluster, unique)
+
+symbol_by_cluster <- split(clusters$Symbol[clusters$Symbol != ""],
+                           clusters$Cluster[clusters$Symbol != ""])
+symbol_by_cluster <- lapply(symbol_by_cluster, unique)
+
+cluster_ids <- levels(clusters$Cluster)
+
+cat("Entrez per cluster:\n"); print(lengths(entrez_by_cluster))
+cat("\nSymbols per cluster:\n"); print(lengths(symbol_by_cluster))
+```
+
+# BioMart: human orthologs for the human-only gene sets
+
+```{r}
+# Used by Hallmark and MitoCarta only. KEGG and GO run on the finch
+# annotation and are untouched by this chunk.
+
+ortho_ZF <- getBM(
+  attributes = c("external_gene_name",
+                 "hsapiens_homolog_associated_gene_name",
+                 "hsapiens_homolog_orthology_type"),
+  filters    = "external_gene_name",
+  values     = all_symbols,
+  mart       = mart_finch
+)
+
+ortho_ZF <- ortho_ZF[!is.na(ortho_ZF$hsapiens_homolog_associated_gene_name) &
+                       ortho_ZF$hsapiens_homolog_associated_gene_name != "", ]
+
+if (CONFIG$ortholog_type == "one2one") {
+  ortho_ZF <- ortho_ZF[ortho_ZF$hsapiens_homolog_orthology_type ==
+                         "ortholog_one2one", ]
+}
+
+cat("Orthology types returned:\n")
+print(table(ortho_ZF$hsapiens_homolog_orthology_type))
+
+finch2human <- split(ortho_ZF$hsapiens_homolog_associated_gene_name,
+                     ortho_ZF$external_gene_name)
+
+to_human <- function(x) unique(unlist(finch2human[x], use.names = FALSE))
+
+symbol_by_cluster_hs <- lapply(symbol_by_cluster, to_human)
+universe_symbol_hs   <- to_human(universe_symbol)
+
+cat("\nFinch genes with a human ortholog:", length(finch2human),
+    "of", length(all_symbols),
+    sprintf("(%.1f%%)\n", 100 * length(finch2human) / length(all_symbols)))
+cat("Human universe:", length(universe_symbol_hs), "symbols\n\n")
+cat("Human orthologs per cluster:\n")
+print(lengths(symbol_by_cluster_hs))
+```
+
+# Helpers: dotplot style and table export
+
+```{r}
+enrich_dotplot <- function(res, title, show_cat) {
+  if (is.null(res) || nrow(as.data.frame(res)) == 0) return(NULL)
+  dotplot(res, showCategory = show_cat, title = title) +
+    theme(
+      text         = element_text(size = 14),
+      plot.title   = element_text(size = 16, face = "bold"),
+      axis.text.y  = element_text(size = 11),
+      axis.text.x  = element_text(size = 12),
+      axis.title   = element_text(size = 14),
+      legend.text  = element_text(size = 11),
+      legend.title = element_text(size = 12)
+    )
+}
+
+save_enrich <- function(res, file_label) {
+  if (is.null(res) || nrow(as.data.frame(res)) == 0) return(invisible(FALSE))
+  write.csv(as.data.frame(res),
+            file.path(CONFIG$out_dir, paste0(file_label, ".csv")),
+            row.names = FALSE)
+  invisible(TRUE)
+}
+```
+
+# AnnotationHub: OrgDb for Taeniopygia guttata
+
+```{r}
+
+ah <- AnnotationHub()
+zf_orgdb_hits <- query(ah, c("OrgDb", "Taeniopygia guttata"))
+print(zf_orgdb_hits)
+
+orgdb_ZF <- zf_orgdb_hits[[length(zf_orgdb_hits)]]
+
+cat("Available keytypes:\n")
+print(keytypes(orgdb_ZF))
+
+```
+
+# GO per cluster: BP, MF and CC stacked
+
+```{r, fig.width=12, fig.height=20}
+for (cl in cluster_ids) {
+
+  syms <- symbol_by_cluster[[cl]]
+  cat("Cluster", cl, "-", length(syms), "genes\n")
+
+  go_plots <- list()
+
+  for (ont in CONFIG$go_ontologies) {
+    res <- enrichGO(
+      gene          = syms,
+      OrgDb         = orgdb_ZF,
+      keyType       = CONFIG$go_key_type,
+      ont           = ont,
+      universe      = universe_symbol,
+      minGSSize     = CONFIG$go_min_gs,
+      maxGSSize     = CONFIG$go_max_gs,
+      pvalueCutoff  = CONFIG$pvalue_cutoff
+    )
+
+    n_terms <- if (is.null(res)) 0 else nrow(as.data.frame(res))
+    cat("  ", ont, ":", n_terms, "terms\n")
+
+    save_enrich(res, sprintf("Cluster%s_GO_%s", cl, ont))
+    p <- enrich_dotplot(res, paste0("Cluster ", cl, " - ", ont),
+                        CONFIG$go_show_cat)
+    if (!is.null(p)) go_plots[[ont]] <- p
+  }
+
+  if (length(go_plots) > 0) {
+    combined <- wrap_plots(go_plots, ncol = 1) +
+      plot_annotation(
+        title = paste0("Cluster ", cl, " GO - BP / MF / CC"),
+        theme = theme(plot.title = element_text(size = 20, face = "bold"))
+      )
+    ggsave(file.path(CONFIG$out_dir,
+                     sprintf("Cluster%s_GO_combined.png", cl)),
+           combined, width = 12, height = 7 * length(go_plots),
+           dpi = 300, limitsize = FALSE)
+    print(combined)
+  } else {
+    cat("   No GO terms to plot for cluster", cl, "\n")
+  }
+  cat("\n")
+}
+```
+
+# KEGG per cluster
+
+```{r, fig.width=10, fig.height=8}
+for (cl in cluster_ids) {
+
+  ents <- entrez_by_cluster[[cl]]
+  cat("Cluster", cl, "-", length(ents), "Entrez IDs\n")
+
+  res <- enrichKEGG(
+    gene         = ents,
+    organism     = CONFIG$kegg_organism,
+    universe     = universe_entrez,
+    pvalueCutoff = CONFIG$pvalue_cutoff
+  )
+
+  n_terms <- if (is.null(res)) 0 else nrow(as.data.frame(res))
+  cat("  KEGG:", n_terms, "pathways\n\n")
+
+  save_enrich(res, sprintf("Cluster%s_KEGG", cl))
+  p <- enrich_dotplot(res, paste0("Cluster ", cl, " - KEGG"), 20)
+
+  if (!is.null(p)) {
+    ggsave(file.path(CONFIG$out_dir, sprintf("Cluster%s_KEGG.png", cl)),
+           p, width = 10, height = 8, dpi = 300)
+    print(p)
+  }
+}
+```
+
+# MSigDB Hallmark per cluster
+
+```{r, fig.width=10, fig.height=8}
+hallmark <- msigdbr(species = "Homo sapiens", category = "H")
+
+hallmark_df <- hallmark %>%
+  dplyr::select(gs_name, gene_symbol) %>%
+  dplyr::distinct()
+
+cat("Human orthologs matching Hallmark:",
+    length(intersect(universe_symbol_hs, unique(hallmark_df$gene_symbol))), "\n\n")
+
+for (cl in cluster_ids) {
+
+  syms <- symbol_by_cluster_hs[[cl]]
+  cat("Cluster", cl, "-", length(syms), "human orthologs\n")
+
+  res <- enricher(
+    gene         = syms,
+    TERM2GENE    = hallmark_df,
+    universe     = universe_symbol_hs,
+    pvalueCutoff = CONFIG$pvalue_cutoff
+  )
+
+  n_terms <- if (is.null(res)) 0 else nrow(as.data.frame(res))
+  cat("  Hallmark:", n_terms, "sets\n\n")
+
+  save_enrich(res, sprintf("Cluster%s_MSigDB_Hallmark", cl))
+  p <- enrich_dotplot(res, paste0("Cluster ", cl, " - MSigDB Hallmark"), 20)
+
+  if (!is.null(p)) {
+    ggsave(file.path(CONFIG$out_dir,
+                     sprintf("Cluster%s_MSigDB_Hallmark.png", cl)),
+           p, width = 10, height = 8, dpi = 300)
+    print(p)
+  }
+}
+```
+
+# MitoCarta3.0 per cluster
+
+```{r, fig.width=10, fig.height=8}
+library(readxl)
+library(tidyr)
+
+mc <- readxl::read_excel(CONFIG$mitocarta_xls,
+                         sheet = "A Human MitoCarta3.0")
+
+# MitoPathways: ">" nests levels, "|" separates multiple assignments per gene
+mitocarta_paths <- mc %>%
+  dplyr::filter(MitoCarta3.0_MitoPathways != "0") %>%
+  dplyr::select(Symbol, MitoCarta3.0_MitoPathways) %>%
+  tidyr::separate_rows(MitoCarta3.0_MitoPathways, sep = "\\s*\\|\\s*") %>%
+  dplyr::mutate(gs_name = trimws(sub(".*>\\s*", "", MitoCarta3.0_MitoPathways))) %>%
+  dplyr::select(gs_name, gene_symbol = Symbol) %>%
+  dplyr::distinct()
+
+mitocarta_df <- dplyr::bind_rows(
+  mitocarta_paths,
+  data.frame(gs_name = "MITOCARTA_ALL", gene_symbol = unique(mc$Symbol))
+)
+
+cat("MitoCarta genes:", length(unique(mc$Symbol)),
+    "| pathway terms:", length(unique(mitocarta_paths$gs_name)), "\n")
+cat("Human orthologs matching MitoCarta:",
+    length(intersect(universe_symbol_hs, unique(mc$Symbol))), "\n\n")
+
+for (cl in cluster_ids) {
+
+  syms <- symbol_by_cluster_hs[[cl]]
+  cat("Cluster", cl, "-", length(syms), "human orthologs\n")
+
+  res <- enricher(
+    gene         = syms,
+    TERM2GENE    = mitocarta_df,
+    universe     = universe_symbol_hs,
+    minGSSize    = 3,
+    maxGSSize    = 500,
+    pvalueCutoff = CONFIG$pvalue_cutoff
+  )
+
+  n_terms <- if (is.null(res)) 0 else nrow(as.data.frame(res))
+  cat("  MitoCarta:", n_terms, "sets\n\n")
+
+  save_enrich(res, sprintf("Cluster%s_MitoCarta", cl))
+  p <- enrich_dotplot(res, paste0("Cluster ", cl, " - MitoCarta3.0"), 20)
+
+  if (!is.null(p)) {
+    ggsave(file.path(CONFIG$out_dir, sprintf("Cluster%s_MitoCarta.png", cl)),
+           p, width = 10, height = 8, dpi = 300)
+    print(p)
+  }
+}
+```
+
+```{r}
+sessionInfo()
+```

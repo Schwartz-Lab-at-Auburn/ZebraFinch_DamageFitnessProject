@@ -1,0 +1,2 @@
+"ID","Description","GeneRatio","BgRatio","RichFactor","FoldEnrichment","zScore","pvalue","p.adjust","qvalue","geneID","Count"
+"GO:0008094","ATP-dependent activity, acting on DNA","8/169","67/6992",0.119402985074627,4.9400335600106,5.09979538083394,0.000191100339933457,0.048539486343098,0.0470710310993988,"HELB/TOP2B/MLH1/IGHMBP2/PMS1/ATAD5/HELZ2/ERCC6L2",8

@@ -1,0 +1,4 @@
+"ID","Description","GeneRatio","BgRatio","RichFactor","FoldEnrichment","zScore","pvalue","p.adjust","qvalue","geneID","Count"
+"Glutamate metabolism","Glutamate metabolism","1/3","4/649",0.25,54.0833333333333,7.25170612353165,0.018404471014955,0.034455047422328,NA,"GPT2",1
+"Itaconate metabolism","Itaconate metabolism","1/3","5/649",0.2,43.2666666666667,6.46058639644779,0.0229700316148853,0.034455047422328,NA,"ACOD1",1
+"Translation factors","Translation factors","1/3","9/649",0.111111111111111,24.037037037037,4.7390332909263,0.041090706927817,0.041090706927817,NA,"HEMK1",1

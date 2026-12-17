@@ -1,0 +1,2 @@
+"category","subcategory","ID","Description","GeneRatio","BgRatio","RichFactor","FoldEnrichment","zScore","pvalue","p.adjust","qvalue","geneID","Count"
+"Metabolism","Energy metabolism","tgu00190","Oxidative phosphorylation","5/29","121/6208",0.0413223140495868,8.84582502137361,5.97049620356079,0.000211390341392056,0.0086670039970743,0.00845561365568225,"100227546/100222863/100227575/100228353/115490907",5

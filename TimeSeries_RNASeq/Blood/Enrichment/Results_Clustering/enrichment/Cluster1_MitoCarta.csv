@@ -1,0 +1,3 @@
+"ID","Description","GeneRatio","BgRatio","RichFactor","FoldEnrichment","zScore","pvalue","p.adjust","qvalue","geneID","Count"
+"Apoptosis","Apoptosis","1/1","15/649",0.0666666666666667,43.2666666666667,6.50128192487195,0.0231124807395994,0.0354391371340524,NA,"AIFM3",1
+"Fe-S-containing proteins","Fe-S-containing proteins","1/1","23/649",0.0434782608695652,28.2173913043478,5.21702897292586,0.0354391371340524,0.0354391371340524,NA,"AIFM3",1

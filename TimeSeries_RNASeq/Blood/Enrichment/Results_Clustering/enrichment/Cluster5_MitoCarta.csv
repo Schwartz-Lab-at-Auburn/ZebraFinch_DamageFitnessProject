@@ -1,0 +1,4 @@
+"ID","Description","GeneRatio","BgRatio","RichFactor","FoldEnrichment","zScore","pvalue","p.adjust","qvalue","geneID","Count"
+"Choline and betaine metabolism","Choline and betaine metabolism","1/1","6/649",0.166666666666667,108.166666666667,10.352133435513,0.00924499229583975,0.0169491525423729,NA,"SARDH",1
+"Folate and 1-C metabolism","Folate and 1-C metabolism","1/1","11/649",0.0909090909090909,59,7.61577310586391,0.0169491525423729,0.0169491525423729,NA,"SARDH",1
+"Glycine metabolism","Glycine metabolism","1/1","11/649",0.0909090909090909,59,7.61577310586391,0.0169491525423729,0.0169491525423729,NA,"SARDH",1

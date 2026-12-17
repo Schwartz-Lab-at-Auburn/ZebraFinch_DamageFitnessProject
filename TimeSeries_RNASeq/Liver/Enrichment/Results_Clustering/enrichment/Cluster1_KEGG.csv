@@ -1,0 +1,2 @@
+"category","subcategory","ID","Description","GeneRatio","BgRatio","RichFactor","FoldEnrichment","zScore","pvalue","p.adjust","qvalue","geneID","Count"
+"Genetic Information Processing","Folding, sorting and degradation","tgu04141","Protein processing in endoplasmic reticulum","9/83","153/6208",0.0588235294117647,4.39971651311127,4.95630722196884,0.000183690791835794,0.0145115725550277,0.0137284697056225,"100224462/100232043/100225821/100223479/100217667/100190262/100225681/100218236/100221810",9

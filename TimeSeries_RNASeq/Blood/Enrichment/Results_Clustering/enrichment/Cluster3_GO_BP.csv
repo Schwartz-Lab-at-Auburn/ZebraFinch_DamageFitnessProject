@@ -1,0 +1,2 @@
+"ID","Description","GeneRatio","BgRatio","RichFactor","FoldEnrichment","zScore","pvalue","p.adjust","qvalue","geneID","Count"
+"GO:0031047","regulatory ncRNA-mediated gene silencing","7/157","29/6972",0.241379310344828,10.7190863167143,7.96004078577812,2.64320010936542e-06,0.00218064009022647,0.00208951924435098,"ZC3H7B/PLD6/TNRC6A/ZNFX1/HELZ2/MOV10/ARB2A",7

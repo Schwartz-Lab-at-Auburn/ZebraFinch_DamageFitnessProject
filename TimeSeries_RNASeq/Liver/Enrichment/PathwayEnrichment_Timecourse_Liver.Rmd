@@ -1,22 +1,16 @@
 ---
-title: "PathwayEnrichment — Liver Time-Series"
-author: "Ali Amer"
-date: "2026-08-07"
+title: "Pathway enrichment of trajectory clusters"
 output: html_document
 ---
 
-# Script Goal:
-# 1. Load Timeseries_spline_results.csv from the liver A-E timecourse script
-#    (Symbol, spline FDR, per-contrast logFC_/FDR_ columns, Cluster)
-# 2. Map Symbol -> Entrez via biomaRt
-# 3. Build one ranked list per adjacent/endpoint contrast:
-#    sign(logFC) * -log10(FDR), Inf-guarded
-# 4. GSEA per contrast: gseKEGG (tgu), gseGO (BP/MF/CC), MSigDB Hallmark,
-#    MitoCarta3.0
-# 5. ORA per temporal cluster (k-means clusters from the timecourse script)
-#    via compareCluster with universe = all tested genes: GO, KEGG, Hallmark
+# Script goal
+# 1. Load the k-means cluster assignments from the time-series pipeline
+# 2. Clean gene IDs to symbols and map to Entrez via biomaRt
+# 3. Over-representation for each cluster on its own
+# 4. KEGG, GO (BP/MF/CC stacked), MSigDB Hallmark and MitoCarta3.0
+# 5. Export one table and one figure per cluster per database
 
-# Clear Memory and Check working directory
+# Clear memory and check working directory
 
 ```{r}
 
@@ -29,15 +23,13 @@ getwd()
 
 ```{r}
 library(dplyr)
-library(tidyr)
-library(readxl)
 library(biomaRt)
 library(clusterProfiler)
 library(AnnotationHub)
 library(ggplot2)
 library(patchwork)
-library(msigdbr)
 library(enrichplot)
+library(msigdbr)
 ```
 
 # CONFIG
@@ -45,13 +37,15 @@ library(enrichplot)
 ```{r}
 
 CONFIG <- list(
-  tissue      = "Liver",
-  results_csv = "DifferentialGeneExpression/Timeseries_spline_results.csv",
-  out_root    = "Results/Enrichment_Timecourse_Liver",
+  # Written by the lfc-final chunk of the time-series document
+  cluster_csv  = "~/Documents/GitHub/ZebraFinch_DamageFitnessProject/TimeSeries_RNASeq/Liver/GeneExpressionAnalysis/Results_Clustering/tables/kmeans_clusters.csv",
 
-  # Contrast columns present as logFC_<name> / FDR_<name> in the results CSV
-  contrasts = c("Heat_vs_Control", "Rec2h_vs_Heat", "Rec24h_vs_Rec2h",
-                "Rec2wk_vs_Rec24h", "Rec2wk_vs_Control"),
+  # Every gene that entered the analysis, written by the lfc-compute chunk
+  universe_csv = "~/Documents/GitHub/ZebraFinch_DamageFitnessProject/TimeSeries_RNASeq/Liver/GeneExpressionAnalysis/Results_Clustering/tables/lfc_vs_control.csv",
+
+  # "all_tested" = background is every expressed gene
+  # "clustered"  = background is only the genes that passed the LFC filter
+  universe_scope = "all_tested",
 
   # Ensembl BioMart
   biomart_dataset = "tguttata_gene_ensembl",
@@ -61,43 +55,56 @@ CONFIG <- list(
   kegg_organism = "tgu",
   pvalue_cutoff = 0.05,
 
-  # GO — via AnnotationHub OrgDb (org.Taeniopygia_guttata)
+  # GO via AnnotationHub OrgDb (org.Taeniopygia_guttata)
   go_ontologies = c("BP", "MF", "CC"),
   go_key_type   = "SYMBOL",
   go_min_gs     = 10,
   go_max_gs     = 500,
-  go_show_cat   = 10,
+  go_show_cat   = 20,
+
+  # Hallmark and MitoCarta are human sets, so finch genes are mapped to human
+  # orthologs first. "one2one" keeps only unambiguous pairs; "all" keeps every
+  # orthology type, which lets one finch gene map to several human genes.
+  ortholog_type = "one2one",
 
   # MitoCarta
   mitocarta_xls = "Human.MitoCarta3.0.xls",
 
-  # Clusters (from the timecourse script's k-means)
-  n_clusters = 6
+  out_dir = "Results_Clustering/enrichment"
 )
 
-dir.create(CONFIG$out_root, recursive = TRUE, showWarnings = FALSE)
-for (cn in CONFIG$contrasts) {
-  dir.create(file.path(CONFIG$out_root, cn), recursive = TRUE,
-             showWarnings = FALSE)
-}
-dir.create(file.path(CONFIG$out_root, "Clusters"), recursive = TRUE,
-           showWarnings = FALSE)
+dir.create(CONFIG$out_dir, recursive = TRUE, showWarnings = FALSE)
 ```
 
-# Load time-series results
+# Load cluster assignments and the gene universe
 
 ```{r}
-res <- read.csv(CONFIG$results_csv, stringsAsFactors = FALSE,
-                check.names = FALSE)
-cat(CONFIG$tissue, "time-series rows loaded:", nrow(res), "\n")
+clusters <- read.csv(CONFIG$cluster_csv, stringsAsFactors = FALSE)
+stopifnot(all(c("gene", "kmeans_K") %in% colnames(clusters)))
 
-stopifnot("Symbol" %in% colnames(res),
-          "Cluster" %in% colnames(res),
-          all(paste0("logFC_", CONFIG$contrasts) %in% colnames(res)),
-          all(paste0("FDR_",   CONFIG$contrasts) %in% colnames(res)))
+universe_tab <- read.csv(CONFIG$universe_csv, row.names = 1, check.names = FALSE)
+
+# Gene IDs are already bare symbols in these files; this is a no-op if so
+clean_sym <- function(x) sub("\\|.*", "", sub("^gene-", "", x))
+
+clusters$Symbol <- clean_sym(clusters$gene)
+universe_symbol <- unique(clean_sym(rownames(universe_tab)))
+
+if (CONFIG$universe_scope == "clustered") {
+  universe_symbol <- unique(clusters$Symbol)
+}
+
+clusters$Cluster <- factor(clusters$kmeans_K,
+                           levels = sort(unique(clusters$kmeans_K)))
+
+cat("Clusters:", nlevels(clusters$Cluster), "\n")
+print(table(clusters$Cluster))
+cat("\nGenes in clusters:", nrow(clusters),
+    "| background universe:", length(universe_symbol),
+    "(", CONFIG$universe_scope, ")\n")
 ```
 
-# BioMart: map Symbol -> Entrez
+# BioMart: map symbol to Entrez
 
 ```{r}
 
@@ -107,7 +114,7 @@ mart_finch <- useEnsembl(
   version = CONFIG$biomart_version
 )
 
-all_symbols <- unique(res$Symbol)
+all_symbols <- unique(c(clusters$Symbol, universe_symbol))
 cat("Unique symbols to map:", length(all_symbols), "\n\n")
 
 map_ZF <- getBM(
@@ -117,16 +124,105 @@ map_ZF <- getBM(
   mart       = mart_finch
 )
 
-res$Entrez <- map_ZF$entrezgene_id[match(res$Symbol, map_ZF$external_gene_name)]
+clusters$Entrez <- map_ZF$entrezgene_id[match(clusters$Symbol,
+                                              map_ZF$external_gene_name)]
+universe_entrez <- unique(na.omit(
+  map_ZF$entrezgene_id[match(universe_symbol, map_ZF$external_gene_name)]
+))
 
-cat("Mapping results:\n")
-cat("  Total genes:", nrow(res), "\n")
-cat("  With Entrez IDs:", sum(!is.na(res$Entrez)), "\n")
-cat("  Success rate:", round(sum(!is.na(res$Entrez)) / nrow(res) * 100, 1),
-    "%\n\n")
+cat("Cluster genes with Entrez IDs:", sum(!is.na(clusters$Entrez)),
+    "of", nrow(clusters),
+    sprintf("(%.1f%%)\n", 100 * mean(!is.na(clusters$Entrez))))
+cat("Universe genes with Entrez IDs:", length(universe_entrez),
+    "of", length(universe_symbol), "\n")
 ```
 
-# AnnotationHub: fetch the NCBI-built OrgDb for Taeniopygia guttata
+# Build the per-cluster gene lists
+
+```{r}
+entrez_by_cluster <- split(as.character(clusters$Entrez[!is.na(clusters$Entrez)]),
+                           clusters$Cluster[!is.na(clusters$Entrez)])
+entrez_by_cluster <- lapply(entrez_by_cluster, unique)
+
+symbol_by_cluster <- split(clusters$Symbol[clusters$Symbol != ""],
+                           clusters$Cluster[clusters$Symbol != ""])
+symbol_by_cluster <- lapply(symbol_by_cluster, unique)
+
+cluster_ids <- levels(clusters$Cluster)
+
+cat("Entrez per cluster:\n"); print(lengths(entrez_by_cluster))
+cat("\nSymbols per cluster:\n"); print(lengths(symbol_by_cluster))
+```
+
+# BioMart: human orthologs for the human-only gene sets
+
+```{r}
+# Used by Hallmark and MitoCarta only. KEGG and GO run on the finch
+# annotation and are untouched by this chunk.
+
+ortho_ZF <- getBM(
+  attributes = c("external_gene_name",
+                 "hsapiens_homolog_associated_gene_name",
+                 "hsapiens_homolog_orthology_type"),
+  filters    = "external_gene_name",
+  values     = all_symbols,
+  mart       = mart_finch
+)
+
+ortho_ZF <- ortho_ZF[!is.na(ortho_ZF$hsapiens_homolog_associated_gene_name) &
+                       ortho_ZF$hsapiens_homolog_associated_gene_name != "", ]
+
+if (CONFIG$ortholog_type == "one2one") {
+  ortho_ZF <- ortho_ZF[ortho_ZF$hsapiens_homolog_orthology_type ==
+                         "ortholog_one2one", ]
+}
+
+cat("Orthology types returned:\n")
+print(table(ortho_ZF$hsapiens_homolog_orthology_type))
+
+finch2human <- split(ortho_ZF$hsapiens_homolog_associated_gene_name,
+                     ortho_ZF$external_gene_name)
+
+to_human <- function(x) unique(unlist(finch2human[x], use.names = FALSE))
+
+symbol_by_cluster_hs <- lapply(symbol_by_cluster, to_human)
+universe_symbol_hs   <- to_human(universe_symbol)
+
+cat("\nFinch genes with a human ortholog:", length(finch2human),
+    "of", length(all_symbols),
+    sprintf("(%.1f%%)\n", 100 * length(finch2human) / length(all_symbols)))
+cat("Human universe:", length(universe_symbol_hs), "symbols\n\n")
+cat("Human orthologs per cluster:\n")
+print(lengths(symbol_by_cluster_hs))
+```
+
+# Helpers: dotplot style and table export
+
+```{r}
+enrich_dotplot <- function(res, title, show_cat) {
+  if (is.null(res) || nrow(as.data.frame(res)) == 0) return(NULL)
+  dotplot(res, showCategory = show_cat, title = title) +
+    theme(
+      text         = element_text(size = 14),
+      plot.title   = element_text(size = 16, face = "bold"),
+      axis.text.y  = element_text(size = 11),
+      axis.text.x  = element_text(size = 12),
+      axis.title   = element_text(size = 14),
+      legend.text  = element_text(size = 11),
+      legend.title = element_text(size = 12)
+    )
+}
+
+save_enrich <- function(res, file_label) {
+  if (is.null(res) || nrow(as.data.frame(res)) == 0) return(invisible(FALSE))
+  write.csv(as.data.frame(res),
+            file.path(CONFIG$out_dir, paste0(file_label, ".csv")),
+            row.names = FALSE)
+  invisible(TRUE)
+}
+```
+
+# AnnotationHub: OrgDb for Taeniopygia guttata
 
 ```{r}
 
@@ -138,19 +234,136 @@ orgdb_ZF <- zf_orgdb_hits[[length(zf_orgdb_hits)]]
 
 cat("Available keytypes:\n")
 print(keytypes(orgdb_ZF))
+
 ```
 
-# Gene-set collections used across contrasts (Hallmark, MitoCarta)
+# GO per cluster: BP, MF and CC stacked
 
-```{r}
+```{r, fig.width=12, fig.height=20}
+for (cl in cluster_ids) {
+
+  syms <- symbol_by_cluster[[cl]]
+  cat("Cluster", cl, "-", length(syms), "genes\n")
+
+  go_plots <- list()
+
+  for (ont in CONFIG$go_ontologies) {
+    res <- enrichGO(
+      gene          = syms,
+      OrgDb         = orgdb_ZF,
+      keyType       = CONFIG$go_key_type,
+      ont           = ont,
+      universe      = universe_symbol,
+      minGSSize     = CONFIG$go_min_gs,
+      maxGSSize     = CONFIG$go_max_gs,
+      pvalueCutoff  = CONFIG$pvalue_cutoff
+    )
+
+    n_terms <- if (is.null(res)) 0 else nrow(as.data.frame(res))
+    cat("  ", ont, ":", n_terms, "terms\n")
+
+    save_enrich(res, sprintf("Cluster%s_GO_%s", cl, ont))
+    p <- enrich_dotplot(res, paste0("Cluster ", cl, " - ", ont),
+                        CONFIG$go_show_cat)
+    if (!is.null(p)) go_plots[[ont]] <- p
+  }
+
+  if (length(go_plots) > 0) {
+    combined <- wrap_plots(go_plots, ncol = 1) +
+      plot_annotation(
+        title = paste0("Cluster ", cl, " GO - BP / MF / CC"),
+        theme = theme(plot.title = element_text(size = 20, face = "bold"))
+      )
+    ggsave(file.path(CONFIG$out_dir,
+                     sprintf("Cluster%s_GO_combined.png", cl)),
+           combined, width = 12, height = 7 * length(go_plots),
+           dpi = 300, limitsize = FALSE)
+    print(combined)
+  } else {
+    cat("   No GO terms to plot for cluster", cl, "\n")
+  }
+  cat("\n")
+}
+```
+
+# KEGG per cluster
+
+```{r, fig.width=10, fig.height=8}
+for (cl in cluster_ids) {
+
+  ents <- entrez_by_cluster[[cl]]
+  cat("Cluster", cl, "-", length(ents), "Entrez IDs\n")
+
+  res <- enrichKEGG(
+    gene         = ents,
+    organism     = CONFIG$kegg_organism,
+    universe     = universe_entrez,
+    pvalueCutoff = CONFIG$pvalue_cutoff
+  )
+
+  n_terms <- if (is.null(res)) 0 else nrow(as.data.frame(res))
+  cat("  KEGG:", n_terms, "pathways\n\n")
+
+  save_enrich(res, sprintf("Cluster%s_KEGG", cl))
+  p <- enrich_dotplot(res, paste0("Cluster ", cl, " - KEGG"), 20)
+
+  if (!is.null(p)) {
+    ggsave(file.path(CONFIG$out_dir, sprintf("Cluster%s_KEGG.png", cl)),
+           p, width = 10, height = 8, dpi = 300)
+    print(p)
+  }
+}
+```
+
+# MSigDB Hallmark per cluster
+
+```{r, fig.width=10, fig.height=8}
 hallmark <- msigdbr(species = "Homo sapiens", category = "H")
+
 hallmark_df <- hallmark %>%
   dplyr::select(gs_name, gene_symbol) %>%
   dplyr::distinct()
 
+cat("Human orthologs matching Hallmark:",
+    length(intersect(universe_symbol_hs, unique(hallmark_df$gene_symbol))), "\n\n")
+
+for (cl in cluster_ids) {
+
+  syms <- symbol_by_cluster_hs[[cl]]
+  cat("Cluster", cl, "-", length(syms), "human orthologs\n")
+
+  res <- enricher(
+    gene         = syms,
+    TERM2GENE    = hallmark_df,
+    universe     = universe_symbol_hs,
+    pvalueCutoff = CONFIG$pvalue_cutoff
+  )
+
+  n_terms <- if (is.null(res)) 0 else nrow(as.data.frame(res))
+  cat("  Hallmark:", n_terms, "sets\n\n")
+
+  save_enrich(res, sprintf("Cluster%s_MSigDB_Hallmark", cl))
+  p <- enrich_dotplot(res, paste0("Cluster ", cl, " - MSigDB Hallmark"), 20)
+
+  if (!is.null(p)) {
+    ggsave(file.path(CONFIG$out_dir,
+                     sprintf("Cluster%s_MSigDB_Hallmark.png", cl)),
+           p, width = 10, height = 8, dpi = 300)
+    print(p)
+  }
+}
+```
+
+# MitoCarta3.0 per cluster
+
+```{r, fig.width=10, fig.height=8}
+library(readxl)
+library(tidyr)
+
 mc <- readxl::read_excel(CONFIG$mitocarta_xls,
                          sheet = "A Human MitoCarta3.0")
 
+# MitoPathways: ">" nests levels, "|" separates multiple assignments per gene
 mitocarta_paths <- mc %>%
   dplyr::filter(MitoCarta3.0_MitoPathways != "0") %>%
   dplyr::select(Symbol, MitoCarta3.0_MitoPathways) %>%
@@ -166,274 +379,34 @@ mitocarta_df <- dplyr::bind_rows(
 
 cat("MitoCarta genes:", length(unique(mc$Symbol)),
     "| pathway terms:", length(unique(mitocarta_paths$gs_name)), "\n")
-```
+cat("Human orthologs matching MitoCarta:",
+    length(intersect(universe_symbol_hs, unique(mc$Symbol))), "\n\n")
 
-# Ranked-list builder: sign(logFC) * -log10(FDR), Inf-guarded
+for (cl in cluster_ids) {
 
-```{r}
+  syms <- symbol_by_cluster_hs[[cl]]
+  cat("Cluster", cl, "-", length(syms), "human orthologs\n")
 
-make_rank <- function(df, contrast, id_col) {
-  lfc <- df[[paste0("logFC_", contrast)]]
-  fdr <- df[[paste0("FDR_",   contrast)]]
-
-  ## Guard against FDR == 0 producing Inf ranks
-  fdr_min <- min(fdr[fdr > 0], na.rm = TRUE)
-  fdr     <- pmax(fdr, fdr_min / 10)
-
-  rk  <- sign(lfc) * -log10(fdr)
-  ids <- as.character(df[[id_col]])
-
-  keep <- !is.na(rk) & !is.na(ids) & ids != ""
-  gl   <- setNames(rk[keep], ids[keep])
-  gl   <- gl[!duplicated(names(gl))]
-  sort(gl, decreasing = TRUE)
-}
-```
-
-# GSEA helpers (one call per contrast)
-
-```{r}
-
-save_gsea <- function(res_obj, out_dir, file_stub, title) {
-  if (is.null(res_obj) || nrow(res_obj@result) == 0) {
-    cat("  No significant sets for", file_stub, "\n\n")
-    return(invisible(NULL))
-  }
-  cat("  \u2713 Found", nrow(res_obj@result), "sets for", file_stub, "\n\n")
-
-  write.csv(res_obj@result,
-            file.path(out_dir, paste0(file_stub, ".csv")),
-            row.names = FALSE)
-
-  p <- enrichplot::dotplot(res_obj, showCategory = 20, split = ".sign",
-                           title = title) +
-    ggplot2::facet_grid(. ~ .sign,
-      labeller = ggplot2::labeller(.sign = c(activated  = "Up",
-                                             suppressed = "Down")))
-
-  ggplot2::ggsave(file.path(out_dir, paste0(file_stub, ".png")),
-                  p, width = 14, height = 10, dpi = 300)
-  print(p)
-  invisible(res_obj)
-}
-
-run_contrast_gsea <- function(contrast) {
-
-  out_dir <- file.path(CONFIG$out_root, contrast)
-  cat("### GSEA:", CONFIG$tissue, contrast, "###\n")
-
-  gl_entrez <- make_rank(res, contrast, "Entrez")
-  gl_symbol <- make_rank(res, contrast, "Symbol")
-  cat("  Ranked genes (Entrez):", length(gl_entrez),
-      "| (Symbol):", length(gl_symbol), "\n\n")
-
-  ## KEGG
-  gk <- gseKEGG(gl_entrez,
-                organism     = CONFIG$kegg_organism,
-                pvalueCutoff = CONFIG$pvalue_cutoff,
-                verbose      = FALSE)
-  save_gsea(gk, out_dir, paste0("GSE_KEGG_", contrast),
-            paste(CONFIG$tissue, contrast, "GSEA KEGG"))
-
-  ## GO (BP / MF / CC, combined with patchwork)
-  go_plots <- list()
-  for (ont in CONFIG$go_ontologies) {
-    gg <- gseGO(gl_symbol,
-                OrgDb        = orgdb_ZF,
-                keyType      = CONFIG$go_key_type,
-                ont          = ont,
-                minGSSize    = CONFIG$go_min_gs,
-                maxGSSize    = CONFIG$go_max_gs,
-                pvalueCutoff = CONFIG$pvalue_cutoff,
-                verbose      = FALSE)
-    if (!is.null(gg) && nrow(gg@result) > 0) {
-      cat("  \u2713 Found", nrow(gg@result), ont, "terms\n")
-      write.csv(gg@result,
-                file.path(out_dir, paste0("GO_GSEA_", contrast, "_", ont, ".csv")),
-                row.names = FALSE)
-      go_plots[[ont]] <- dotplot(gg, showCategory = CONFIG$go_show_cat,
-                                 split = ".sign",
-                                 title = paste0(contrast, " - ", ont)) +
-        facet_grid(. ~ .sign,
-          labeller = labeller(.sign = c(activated  = "Up",
-                                        suppressed = "Down")))
-    } else {
-      cat("  No significant", ont, "terms.\n")
-    }
-  }
-  if (length(go_plots) > 0) {
-    combined_go <- wrap_plots(go_plots, ncol = 1) +
-      plot_annotation(title = paste(CONFIG$tissue, contrast,
-                                    "GO GSEA — BP / MF / CC"))
-    ggsave(file.path(out_dir, paste0("GO_GSEA_", contrast, "_combined.png")),
-           combined_go, width = 14, height = 8 * length(go_plots), dpi = 300)
-    print(combined_go)
-  }
-
-  ## MSigDB Hallmark
-  gh <- GSEA(geneList     = gl_symbol,
-             TERM2GENE    = hallmark_df,
-             minGSSize    = 10,
-             maxGSSize    = 500,
-             pvalueCutoff = CONFIG$pvalue_cutoff,
-             verbose      = FALSE)
-  save_gsea(gh, out_dir, paste0("GSEA_MSigDB_", contrast),
-            paste(CONFIG$tissue, contrast, "GSEA MSigDB Hallmark"))
-
-  ## MitoCarta
-  gm <- GSEA(geneList     = gl_symbol,
-             TERM2GENE    = mitocarta_df,
-             minGSSize    = 3,
-             maxGSSize    = 500,
-             pvalueCutoff = CONFIG$pvalue_cutoff,
-             verbose      = FALSE)
-  save_gsea(gm, out_dir, paste0("GSEA_MitoCarta_", contrast),
-            paste(CONFIG$tissue, contrast, "GSEA MitoCarta3.0"))
-
-  invisible(NULL)
-}
-```
-
-### GSEA: all contrasts ###
-
-```{r, fig.width = 14, fig.height = 10}
-for (cn in CONFIG$contrasts) run_contrast_gsea(cn)
-```
-
-# ORA per temporal cluster
-
-# Cluster membership comes from the timecourse script's k-means (Cluster
-# column, NA for non-significant genes). Universe = all tested genes, so the
-# background matches the filterByExpr-retained set rather than the whole
-# genome annotation.
-
-```{r}
-cluster_symbols <- lapply(seq_len(CONFIG$n_clusters), function(k) {
-  unique(na.omit(res$Symbol[res$Cluster %in% k & res$Symbol != ""]))
-})
-names(cluster_symbols) <- paste0("Cluster_", seq_len(CONFIG$n_clusters))
-
-cluster_entrez <- lapply(seq_len(CONFIG$n_clusters), function(k) {
-  unique(na.omit(as.character(res$Entrez[res$Cluster %in% k])))
-})
-names(cluster_entrez) <- names(cluster_symbols)
-
-print(lengths(cluster_symbols))
-
-universe_symbol <- unique(res$Symbol[!is.na(res$Symbol) & res$Symbol != ""])
-universe_entrez <- unique(na.omit(as.character(res$Entrez)))
-cat("Universe:", length(universe_symbol), "symbols |",
-    length(universe_entrez), "Entrez\n")
-
-cluster_symbols <- cluster_symbols[lengths(cluster_symbols) >= 10]
-cluster_entrez  <- cluster_entrez[lengths(cluster_entrez)  >= 10]
-```
-
-### ORA GO per cluster ###
-
-```{r, fig.width = 12, fig.height = 10}
-for (ont in CONFIG$go_ontologies) {
-  cat("### ORA GO:", CONFIG$tissue, "clusters -", ont, "###\n")
-
-  go_cc <- compareCluster(
-    geneCluster  = cluster_symbols,
-    fun          = "enrichGO",
-    OrgDb        = orgdb_ZF,
-    keyType      = CONFIG$go_key_type,
-    ont          = ont,
-    universe     = universe_symbol,
-    minGSSize    = CONFIG$go_min_gs,
-    maxGSSize    = CONFIG$go_max_gs,
+  res <- enricher(
+    gene         = syms,
+    TERM2GENE    = mitocarta_df,
+    universe     = universe_symbol_hs,
+    minGSSize    = 3,
+    maxGSSize    = 500,
     pvalueCutoff = CONFIG$pvalue_cutoff
   )
 
-  if (!is.null(go_cc) && nrow(go_cc@compareClusterResult) > 0) {
-    cat("  \u2713 Found", nrow(go_cc@compareClusterResult), ont, "rows\n\n")
+  n_terms <- if (is.null(res)) 0 else nrow(as.data.frame(res))
+  cat("  MitoCarta:", n_terms, "sets\n\n")
 
-    write.csv(go_cc@compareClusterResult,
-              file.path(CONFIG$out_root, "Clusters",
-                        paste0("ORA_GO_Clusters_", ont, ".csv")),
-              row.names = FALSE)
+  save_enrich(res, sprintf("Cluster%s_MitoCarta", cl))
+  p <- enrich_dotplot(res, paste0("Cluster ", cl, " - MitoCarta3.0"), 20)
 
-    p <- dotplot(go_cc, showCategory = CONFIG$go_show_cat) +
-      labs(title = paste(CONFIG$tissue, "temporal clusters — GO", ont))
-
-    ggsave(file.path(CONFIG$out_root, "Clusters",
-                     paste0("ORA_GO_Clusters_", ont, ".png")),
-           p, width = 12, height = 10, dpi = 300)
+  if (!is.null(p)) {
+    ggsave(file.path(CONFIG$out_dir, sprintf("Cluster%s_MitoCarta.png", cl)),
+           p, width = 10, height = 8, dpi = 300)
     print(p)
-  } else {
-    cat("  No significant", ont, "terms across clusters.\n\n")
   }
-}
-```
-
-### ORA KEGG per cluster ###
-
-```{r, fig.width = 12, fig.height = 10}
-cat("### ORA KEGG:", CONFIG$tissue, "clusters ###\n")
-
-kegg_cc <- compareCluster(
-  geneCluster  = cluster_entrez,
-  fun          = "enrichKEGG",
-  organism     = CONFIG$kegg_organism,
-  universe     = universe_entrez,
-  pvalueCutoff = CONFIG$pvalue_cutoff
-)
-
-if (!is.null(kegg_cc) && nrow(kegg_cc@compareClusterResult) > 0) {
-  cat("  \u2713 Found", nrow(kegg_cc@compareClusterResult), "rows\n\n")
-
-  write.csv(kegg_cc@compareClusterResult,
-            file.path(CONFIG$out_root, "Clusters", "ORA_KEGG_Clusters.csv"),
-            row.names = FALSE)
-
-  p <- dotplot(kegg_cc, showCategory = CONFIG$go_show_cat) +
-    labs(title = paste(CONFIG$tissue, "temporal clusters — KEGG"))
-
-  ggsave(file.path(CONFIG$out_root, "Clusters", "ORA_KEGG_Clusters.png"),
-         p, width = 12, height = 10, dpi = 300)
-  print(p)
-} else {
-  cat("  No significant KEGG pathways across clusters.\n\n")
-}
-```
-
-### ORA MSigDB Hallmark per cluster ###
-
-```{r, fig.width = 12, fig.height = 10}
-cat("### ORA Hallmark:", CONFIG$tissue, "clusters ###\n")
-
-hall_cc <- compareCluster(
-  geneCluster  = cluster_symbols,
-  fun          = "enricher",
-  TERM2GENE    = hallmark_df,
-  universe     = universe_symbol,
-  pvalueCutoff = CONFIG$pvalue_cutoff
-)
-
-if (!is.null(hall_cc) && nrow(hall_cc@compareClusterResult) > 0) {
-  cat("  \u2713 Found", nrow(hall_cc@compareClusterResult), "rows\n\n")
-
-  write.csv(hall_cc@compareClusterResult,
-            file.path(CONFIG$out_root, "Clusters", "ORA_MSigDB_Clusters.csv"),
-            row.names = FALSE)
-
-  p <- dotplot(hall_cc, showCategory = CONFIG$go_show_cat, font.size = 12) +
-    scale_color_gradient(low = "#2c7bb6", high = "#d7191c") +
-    scale_size(range = c(3, 8)) +
-    labs(title = paste(CONFIG$tissue, "temporal clusters — MSigDB Hallmark"),
-         x = "Gene Ratio", y = NULL) +
-    theme_bw(base_size = 12) +
-    theme(strip.text = element_text(size = 12, face = "bold"),
-          axis.text.y = element_text(size = 10),
-          panel.grid.minor = element_blank())
-
-  ggsave(file.path(CONFIG$out_root, "Clusters", "ORA_MSigDB_Clusters.png"),
-         p, width = 12, height = 10, dpi = 300)
-  print(p)
-} else {
-  cat("  No significant Hallmark sets across clusters.\n\n")
 }
 ```
 

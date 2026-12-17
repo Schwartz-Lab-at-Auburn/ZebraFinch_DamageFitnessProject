@@ -1,0 +1,2 @@
+"category","subcategory","ID","Description","GeneRatio","BgRatio","RichFactor","FoldEnrichment","zScore","pvalue","p.adjust","qvalue","geneID","Count"
+"Organismal Systems","Immune system","tgu04622","RIG-I-like receptor signaling pathway","7/75","56/6208",0.125,10.3466666666667,7.76922370743348,4.08505076389112e-06,0.00040033497486133,0.000378404702339388,"100227964/100222919/100225529/100224702/100221651/100225734/100220215",7
